@@ -48,7 +48,7 @@
         let names = this.con.col_names
         let i : uint = 0
         while i < this.col_count {
-            if (names.get(i) !? "") == name : return i
+            if (names.get(i) ! "") == name : return i
             i++
         }
         throw .error("Column not found: '" + name + "'", 0, "")
@@ -57,28 +57,28 @@
     /// Returns whether column `col` is SQL `NULL`.
     + fn is_null(col: uint) bool !Error {
         this.check_col(col) !>
-        return this.con.row_col_nulls.get(col) !? true
+        return this.con.row_col_nulls.get(col) ! true
     }
 
     fn raw_slice(col: uint) &[u8] {
         let con = this.con
-        let off = con.row_col_offsets.get(col) !? 0
-        let len = con.row_col_lengths.get(col) !? 0
+        let off = con.row_col_offsets.get(col) ! 0
+        let len = con.row_col_lengths.get(col) ! 0
         return con.reader.source.view(off, len)
     }
 
     fn col_full_type(col: uint) uint {
-        return this.con.col_types.get(col) !? 0
+        return this.con.col_types.get(col) ! 0
     }
 
     /// Reads column `col` as a signed 64-bit integer without heap allocations (0 for NULL).
     + fn get_int(col: uint) int !Error {
         this.check_col(col) !>
-        if this.con.row_col_nulls.get(col) !? true : return 0
+        if this.con.row_col_nulls.get(col) ! true : return 0
         let slice = this.raw_slice(col)
         let full_type = this.col_full_type(col)
         if !this.is_binary {
-            return slice.to_int() !? (slice.to_uint() !? 0).to(int)
+            return slice.to_int() ! (slice.to_uint() ! 0).to(int)
         }
         return decode_binary_slice_int(slice, full_type) !>
     }
@@ -86,18 +86,18 @@
     /// Like `get_int`, but returns `null` when column `col` is SQL `NULL`.
     + fn get_int_or_null(col: uint) ?int !Error {
         this.check_col(col) !>
-        if this.con.row_col_nulls.get(col) !? true : return null
+        if this.con.row_col_nulls.get(col) ! true : return null
         return this.get_int(col) !>
     }
 
     /// Reads column `col` as an unsigned 64-bit integer without heap allocations (0 for NULL).
     + fn get_uint(col: uint) uint !Error {
         this.check_col(col) !>
-        if this.con.row_col_nulls.get(col) !? true : return 0
+        if this.con.row_col_nulls.get(col) ! true : return 0
         let slice = this.raw_slice(col)
         let full_type = this.col_full_type(col)
         if !this.is_binary {
-            return slice.to_uint() !? 0
+            return slice.to_uint() ! 0
         }
         return decode_binary_slice_uint(slice, full_type) !>
     }
@@ -105,18 +105,18 @@
     /// Like `get_uint`, but returns `null` when column `col` is SQL `NULL`.
     + fn get_uint_or_null(col: uint) ?uint !Error {
         this.check_col(col) !>
-        if this.con.row_col_nulls.get(col) !? true : return null
+        if this.con.row_col_nulls.get(col) ! true : return null
         return this.get_uint(col) !>
     }
 
     /// Reads column `col` as a 64-bit float without heap allocations (0.0 for NULL).
     + fn get_float(col: uint) float !Error {
         this.check_col(col) !>
-        if this.con.row_col_nulls.get(col) !? true : return 0.0
+        if this.con.row_col_nulls.get(col) ! true : return 0.0
         let slice = this.raw_slice(col)
         let full_type = this.col_full_type(col)
         if !this.is_binary {
-            return slice.to_float() !? 0.0
+            return slice.to_float() ! 0.0
         }
         return decode_binary_slice_float(slice, full_type) !>
     }
@@ -124,14 +124,14 @@
     /// Like `get_float`, but returns `null` when column `col` is SQL `NULL`.
     + fn get_float_or_null(col: uint) ?float !Error {
         this.check_col(col) !>
-        if this.con.row_col_nulls.get(col) !? true : return null
+        if this.con.row_col_nulls.get(col) ! true : return null
         return this.get_float(col) !>
     }
 
     /// Reads column `col` as a boolean (`1`, `"1"`, or `"true"` is true; false for NULL).
     + fn get_bool(col: uint) bool !Error {
         this.check_col(col) !>
-        if this.con.row_col_nulls.get(col) !? true : return false
+        if this.con.row_col_nulls.get(col) ! true : return false
         let slice = this.raw_slice(col)
         let full_type = this.col_full_type(col)
         if !this.is_binary {
@@ -147,7 +147,7 @@
     /// Like `get_bool`, but returns `null` when column `col` is SQL `NULL`.
     + fn get_bool_or_null(col: uint) ?bool !Error {
         this.check_col(col) !>
-        if this.con.row_col_nulls.get(col) !? true : return null
+        if this.con.row_col_nulls.get(col) ! true : return null
         return this.get_bool(col) !>
     }
 
@@ -158,7 +158,7 @@
     /// returns a view of it (valid until the next `get_bytes` call). Returns an empty slice for NULL.
     + fn get_bytes(col: uint) local &[u8] !Error {
         this.check_col(col) !>
-        if this.con.row_col_nulls.get(col) !? true : return ""
+        if this.con.row_col_nulls.get(col) ! true : return ""
         let slice = this.raw_slice(col)
         if !this.is_binary : return slice
         let full_type = this.col_full_type(col)
@@ -175,7 +175,7 @@
     /// Reads column `col` as a `String` (`""` for NULL).
     + fn get_string(col: uint) String !Error {
         this.check_col(col) !>
-        if this.con.row_col_nulls.get(col) !? true : return ""
+        if this.con.row_col_nulls.get(col) ! true : return ""
         let slice = this.raw_slice(col)
         if !this.is_binary : return slice.to_string()
         let full_type = this.col_full_type(col)
@@ -185,14 +185,14 @@
     /// Like `get_string`, but returns `null` when column `col` is SQL `NULL`.
     + fn get_string_or_null(col: uint) ?String !Error {
         this.check_col(col) !>
-        if this.con.row_col_nulls.get(col) !? true : return null
+        if this.con.row_col_nulls.get(col) ! true : return null
         return this.get_string(col) !>
     }
 
     /// Materializes column `col` as a `Value`.
     + fn get_value(col: uint) Value !Error {
         this.check_col(col) !>
-        if this.con.row_col_nulls.get(col) !? true : return Value.null()
+        if this.con.row_col_nulls.get(col) ! true : return Value.null()
         let slice = this.raw_slice(col)
         let full_type = this.col_full_type(col)
         if !this.is_binary {
@@ -280,7 +280,7 @@ extend Connection {
             let type = full_type & 0xFF
             i++
 
-            let byte = null_data.get(null_start + byte_pos) !? 0
+            let byte = null_data.get(null_start + byte_pos) ! 0
             if (byte & (1 << bit_pos)) > 0 || type == FIELD_TYPE.NULL.to(uint) {
                 offsets.append(0)
                 lengths.append(0)
@@ -369,14 +369,14 @@ fn is_binary_string_like(type: uint) bool {
 }
 
 fn slice_u16_le(s: local &[u8]) u16 {
-    return ((s.get(0) !? 0).to(u16) | ((s.get(1) !? 0).to(u16) << 8))
+    return ((s.get(0) ! 0).to(u16) | ((s.get(1) ! 0).to(u16) << 8))
 }
 
 fn slice_u32_le(s: local &[u8]) u32 {
-    return (s.get(0) !? 0).to(u32)
-        | ((s.get(1) !? 0).to(u32) << 8)
-        | ((s.get(2) !? 0).to(u32) << 16)
-        | ((s.get(3) !? 0).to(u32) << 24)
+    return (s.get(0) ! 0).to(u32)
+        | ((s.get(1) ! 0).to(u32) << 8)
+        | ((s.get(2) ! 0).to(u32) << 16)
+        | ((s.get(3) ! 0).to(u32) << 24)
 }
 
 fn slice_u64_le(s: local &[u8]) u64 {
@@ -389,7 +389,7 @@ fn decode_binary_slice_int(slice: local &[u8], full_type: uint) int !Error {
     let unsigned = (full_type & UNSIGNED_TYPE) > 0
     let type = full_type & 0xFF
     if type == FIELD_TYPE.TINY.to(uint) || type == FIELD_TYPE.BOOL.to(uint) {
-        let v = (slice.get(0) !? 0).to(int)
+        let v = (slice.get(0) ! 0).to(int)
         if !unsigned && v >= 0x80 : v -= 0x100
         return v
     }
@@ -413,7 +413,7 @@ fn decode_binary_slice_int(slice: local &[u8], full_type: uint) int !Error {
         return f64_from_bits(slice_u64_le(slice)).to(int)
     }
     if is_binary_string_like(type) {
-        return slice.to_int() !? 0
+        return slice.to_int() ! 0
     }
     return 0
 }
@@ -442,7 +442,7 @@ fn decode_binary_slice_uint(slice: local &[u8], full_type: uint) uint !Error {
         return f < 0 ? 0 : f.to(uint)
     }
     if is_binary_string_like(type) {
-        return slice.to_uint() !? 0
+        return slice.to_uint() ! 0
     }
     return 0
 }
@@ -466,7 +466,7 @@ fn decode_binary_slice_float(slice: local &[u8], full_type: uint) float !Error {
         return (decode_binary_slice_int(slice, full_type) !>).to(float)
     }
     if is_binary_string_like(type) {
-        return slice.to_float() !? 0.0
+        return slice.to_float() ! 0.0
     }
     return 0.0
 }

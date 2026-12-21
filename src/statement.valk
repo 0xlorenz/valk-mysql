@@ -300,11 +300,11 @@ extend Connection {
         let binds = this.final_binds
         binds.clear()
         each statement.names as name, idx {
-            if statement.long_data_sent.get(idx) !? false {
+            if statement.long_data_sent.get(idx) ! false {
                 binds.append(Value.null())
                 continue
             }
-            let given = values ?! throw .error("No value for the placeholder ':" + name + "'", 0, "")
+            let given = values ?? throw .error("No value for the placeholder ':" + name + "'", 0, "")
             let value = given.get(name) ! throw .error("No value for the placeholder ':" + name + "'", 0, "")
             if !isset(value) {
                 binds.append(Value.null())
@@ -408,7 +408,7 @@ fn name_placeholders(query: String, names: Array[String]) String {
             continue
         }
         if ch == '/' && i < len && query[i] == '*' {
-            let close = query.index_of("*/", i + 1) !? len
+            let close = query.index_of("*/", i + 1) ! len
             let end = close + 2 > len ? len : close + 2
             out.write(query.view(i - 1, end - (i - 1)))
             i = end

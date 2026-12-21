@@ -36,15 +36,15 @@ test "Through the sql package" {
     let rows = db.all("SELECT * FROM sql_users ORDER BY id") ! { println(E.message) assert(false) return }
     assert(rows.length == 2)
     let first = rows.get(0) ! { assert(false) return }
-    assert((first.get("name") !? sql.Value.null()).to_string() == "Ada")
-    assert((first.get("age") !? sql.Value.null()).to_int() == 36)
+    assert((first.get("name") ! sql.Value.null()).to_string() == "Ada")
+    assert((first.get("age") ! sql.Value.null()).to_int() == 36)
     // MySQL has no boolean type, so it comes back as the 1 it stores
-    assert((first.get("active") !? sql.Value.null()).to_bool())
+    assert((first.get("active") ! sql.Value.null()).to_bool())
 
     assert((db.value("SELECT count(*) FROM sql_users") ! { assert(false) return }).to_int() == 2)
     let one = db.one("SELECT * FROM sql_users WHERE name = :name", .{ "name" => "Bob" }) ! { assert(false) return }
     assert(isset(one))
-    if isset(one) : assert((one.get("age") !? sql.Value.null()).to_int() == 20)
+    if isset(one) : assert((one.get("age") ! sql.Value.null()).to_int() == 20)
     assert(!isset(db.one("SELECT * FROM sql_users WHERE name = :name", .{ "name" => "nobody" }) ! { assert(false) return }))
 
     // Errors arrive as sql errors, with the server's number kept
@@ -88,7 +88,7 @@ test "The builder and migrations against MySQL" {
     query.order_by("views DESC")
     let rows = query.all() ! { println(E.message) assert(false) return }
     assert(rows.length == 2)
-    assert(((rows.get(0) !? .{}).get("title") !? sql.Value.null()).to_string() == "third")
+    assert(((rows.get(0) ! .{}).get("title") ! sql.Value.null()).to_string() == "third")
 
     // OFFSET without LIMIT, which MySQL needs a LIMIT in front of
     let offset_rows = db.select("title").from("sql_posts").order_by("id").offset(1).all() ! {
@@ -156,7 +156,7 @@ test "Conditions that mix AND and OR on MySQL" {
         .order_by("name")
         .all() ! { println(E.message) assert(false) return }
     assert(found.length == 2)
-    assert(((found.get(0) !? .{}).get("name") !? sql.Value.null()).to_string() == "ada")
+    assert(((found.get(0) ! .{}).get("name") ! sql.Value.null()).to_string() == "ada")
 
     // A NULL score is found by the group that allows it
     let owners = db.select("name")
@@ -194,7 +194,7 @@ test "Chunking and rows taken over, on MySQL" {
 
     let updated = db.select().from("sql_chunks").chunk_by_id("id", 40, fn(rows: Array[Map[sql.Value]]) bool !sql.Error {
         each rows as row {
-            db.exec("UPDATE sql_chunks SET checked = 1 WHERE id = :id", .{ "id" => row.get("id") !? sql.Value.null() }) !>
+            db.exec("UPDATE sql_chunks SET checked = 1 WHERE id = :id", .{ "id" => row.get("id") ! sql.Value.null() }) !>
         }
         return true
     }) ! { println(E.message) assert(false) return }

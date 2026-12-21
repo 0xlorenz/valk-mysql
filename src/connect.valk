@@ -246,7 +246,7 @@ fn open_connection(sock: net.TcpConnection, options: ConnectOptions, is_unix: bo
             || (this.scaps & CAP.CLIENT_PROTOCOL_41) > 0
             || (this.caps == 0 && this.scaps == 0)
         if proto41 {
-            if r.remaining().length >= 6 && (r.source.get(r.pos) !? 0) == '#' {
+            if r.remaining().length >= 6 && (r.source.get(r.pos) ! 0) == '#' {
                 // sql_state_marker ('#')
                 r.skip(1)
                 sqlstate = r.read_string(5)

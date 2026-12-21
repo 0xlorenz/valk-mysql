@@ -101,19 +101,20 @@ extend Connection {
 
 // Encrypts `in` with the PEM public key and appends the ciphertext to `out`
 fn rsa_public_encrypt(key: String, in: ByteBuffer, out: ByteBuffer) !Error {
-    @unsafe
-    let bio = BIO_new_mem_buf(key.data, key.length.to(i32))
-    if !isset(bio) : throw .error("Failed to allocate RSA key buffer", 0, "")
-    let rsa = PEM_read_bio_RSA_PUBKEY(bio, null, null, null)
-    BIO_free(bio)
-    if !isset(rsa) : throw .error("Failed to parse MySQL RSA public key", 0, "")
-    defer RSA_free(rsa)
+    @unsafe {
+        let bio = BIO_new_mem_buf(key.data, key.length.to(i32))
+        if !isset(bio) : throw .error("Failed to allocate RSA key buffer", 0, "")
+        let rsa = PEM_read_bio_RSA_PUBKEY(bio, null, null, null)
+        BIO_free(bio)
+        if !isset(rsa) : throw .error("Failed to parse MySQL RSA public key", 0, "")
+        defer RSA_free(rsa)
 
-    let rsa_len = RSA_size(rsa)
-    if rsa_len <= 0 : throw .error("Invalid RSA public key size", 0, "")
-    let out_len = rsa_len.to(uint)
-    out.reserve(out_len)
-    let res = RSA_public_encrypt(in.length.to(i32), in.data, out.data.@offset(out.length), rsa, RSA_PKCS1_OAEP_PADDING)
-    if res <= 0 : throw .error("Failed to encrypt password using the mysql RSA public key", 0, "")
-    out.skip(res.to(uint))
+        let rsa_len = RSA_size(rsa)
+        if rsa_len <= 0 : throw .error("Invalid RSA public key size", 0, "")
+        let out_len = rsa_len.to(uint)
+        out.reserve(out_len)
+        let res = RSA_public_encrypt(in.length.to(i32), in.data, out.data.@offset(out.length), rsa, RSA_PKCS1_OAEP_PADDING)
+        if res <= 0 : throw .error("Failed to encrypt password using the mysql RSA public key", 0, "")
+        out.skip(res.to(uint))
+    }
 }

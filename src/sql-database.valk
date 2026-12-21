@@ -95,14 +95,14 @@ class SqlRows is sql.Rows {
         let types = con.col_types
         let i : uint = 0
         while i < count {
-            let name = names.get(i) !? ""
+            let name = names.get(i) ! ""
             let is_null = view.is_null(i) ! throw to_sql_error(E, "")
             if is_null {
                 row.set(name, sql.Value.null())
                 i++
                 continue
             }
-            let full_type = types.get(i) !? 0
+            let full_type = types.get(i) ! 0
             let unsigned = (full_type & UNSIGNED_TYPE) > 0
             let binary = (full_type & BINARY_TYPE) > 0
             let type = full_type & 0xFF

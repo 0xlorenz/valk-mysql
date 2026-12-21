@@ -335,8 +335,8 @@ test "Mock protocol: multi-packet (>16MB) reassembly and 0xFE first-column text 
     if isset(rv) {
         let bytes = rv.get_bytes(0) ! { println(E.message) assert(false) return }
         assert(bytes.length == payload_len)
-        assert((bytes.get(0) !? 0) == 'Z')
-        assert((bytes.get(payload_len - 1) !? 0) == 'Z')
+        assert((bytes.get(0) ! 0) == 'Z')
+        assert((bytes.get(payload_len - 1) ! 0) == 'Z')
     }
     let done = con.fetch_row_view() ! { assert(false) return }
     assert(!isset(done))

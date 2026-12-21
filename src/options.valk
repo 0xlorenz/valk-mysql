@@ -65,7 +65,7 @@ value DEFAULT_CHARSET (45)
 + fn charset_id(name: String) u8 !Error {
     let trimmed = name.trim()
     if trimmed.length == 0 : throw .connect("Empty MySQL charset name")
-    let num = trimmed.to_uint() !? 0
+    let num = trimmed.to_uint() ! 0
     if num > 0 && num <= 255 : return num.to(u8)
 
     let lower = trimmed.lower()

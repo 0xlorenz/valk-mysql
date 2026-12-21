@@ -150,7 +150,7 @@ use valk.json
         let type = this.type
         if type == TYPE.int : return this.int_value
         if type == TYPE.uint : return this.uint_value.to(int)
-        if type == TYPE.string || type == TYPE.bytes : return this.string_value.to_int() !? 0
+        if type == TYPE.string || type == TYPE.bytes : return this.string_value.to_int() ! 0
         if type == TYPE.float : return this.float_value.to(int)
         return 0
     }
@@ -160,7 +160,7 @@ use valk.json
         let type = this.type
         if type == TYPE.uint : return this.uint_value
         if type == TYPE.int : return this.int_value < 0 ? 0 : this.int_value.to(uint)
-        if type == TYPE.string || type == TYPE.bytes : return this.string_value.to_uint() !? 0
+        if type == TYPE.string || type == TYPE.bytes : return this.string_value.to_uint() ! 0
         if type == TYPE.float : return this.float_value < 0 ? 0 : this.float_value.to(uint)
         return 0
     }
@@ -171,19 +171,19 @@ use valk.json
         if type == TYPE.float : return this.float_value
         if type == TYPE.int : return this.int_value.to(float)
         if type == TYPE.uint : return this.uint_value.to(float)
-        if type == TYPE.string || type == TYPE.bytes : return this.string_value.to_float() !? 0
+        if type == TYPE.string || type == TYPE.bytes : return this.string_value.to_float() ! 0
         return 0
     }
 
     /// Decodes a string/bytes value as JSON, or wraps numbers in a `json.Value`.
     + fn to_json() json.Value $auto {
         let type = this.type
-        if type == TYPE.string || type == TYPE.bytes : return json.decode(this.string_value) !? json.new_null()
+        if type == TYPE.string || type == TYPE.bytes : return json.decode(this.string_value) ! json.new_null()
         if type == TYPE.float : return json.new_float(this.float_value)
         if type == TYPE.int : return json.new_int(this.int_value)
         if type == TYPE.uint {
             if this.uint_value <= int.$max.to(uint) : return json.new_int(this.uint_value.to(int))
-            return json.decode(this.uint_value.to_base(10)) !? json.new_float(this.uint_value.to(float))
+            return json.decode(this.uint_value.to_base(10)) ! json.new_float(this.uint_value.to(float))
         }
         return json.new_null()
     }

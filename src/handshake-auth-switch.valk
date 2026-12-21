@@ -12,7 +12,7 @@ extend Connection {
         let auth_plugin = r.read_cstring()
         // Read salt (NUL-terminated or remainder of packet)
         let salt = ""
-        if isset(r.source.index_of_byte(0, r.pos) !? null) {
+        if isset(r.source.index_of_byte(0, r.pos) ! null) {
             salt = r.read_cstring()
         } else {
             salt = r.read_remaining_string()

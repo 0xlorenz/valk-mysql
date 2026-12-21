@@ -60,7 +60,7 @@ extend Connection {
             }
             // Block comments: `/* ... */`
             if ch == '/' && i < len && query[i] == '*' {
-                let close = query.index_of("*/", i + 1) !? len
+                let close = query.index_of("*/", i + 1) ! len
                 let end = close + 2 > len ? len : close + 2
                 r.write(query.view(i - 1, end - (i - 1)))
                 i = end
@@ -180,7 +180,7 @@ fn has_unquoted_semicolon(query: String) bool {
             continue
         }
         if ch == '/' && i < len && query[i] == '*' {
-            let close = query.index_of("*/", i + 1) !? len
+            let close = query.index_of("*/", i + 1) ! len
             i = close + 2 > len ? len : close + 2
             continue
         }

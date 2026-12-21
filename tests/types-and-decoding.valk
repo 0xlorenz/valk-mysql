@@ -189,10 +189,10 @@ test "BIGINT UNSIGNED, BLOB/BINARY with NUL bytes, JSON, ENUM, SET, BIT, NULL" {
     assert(bbin.is_bytes())
     let got_bytes = bbin.to_bytes()
     assert(got_bytes.length == 6)
-    assert((got_bytes.get(0) !? 1) == 0x00)
-    assert((got_bytes.get(1) !? 0) == 0x01)
-    assert((got_bytes.get(4) !? 1) == 0x00)
-    assert((got_bytes.get(5) !? 0) == 0xFF)
+    assert((got_bytes.get(0) ! 1) == 0x00)
+    assert((got_bytes.get(1) ! 0) == 0x01)
+    assert((got_bytes.get(4) ! 1) == 0x00)
+    assert((got_bytes.get(5) ! 0) == 0xFF)
 
     let btxt = br1["txt"] ?? mysql.Value.null()
     assert(btxt.is_string())
@@ -227,11 +227,11 @@ test "BIGINT UNSIGNED, BLOB/BINARY with NUL bytes, JSON, ENUM, SET, BIT, NULL" {
     let sql_row = db.one("SELECT bin, bigu FROM rich_types WHERE id = 2") ! { println(E.message) assert(false) return }
     assert(isset(sql_row))
     if isset(sql_row) {
-        let sb = sql_row.get("bin") !? sql.Value.null()
+        let sb = sql_row.get("bin") ! sql.Value.null()
         assert(sb.is_blob())
         assert(sb.text.length == 6)
         assert(sb.text[0] == 0x00 && sb.text[5] == 0xFF)
-        let sbig = sql_row.get("bigu") !? sql.Value.null()
+        let sbig = sql_row.get("bigu") ! sql.Value.null()
         assert(sbig.to_string() == "10000000000000000000")
     }
 

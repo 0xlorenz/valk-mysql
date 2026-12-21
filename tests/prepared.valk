@@ -22,7 +22,7 @@ test "Prepared statements" {
     find.query(.{ "min" => 5 }) ! { println(E.message) assert(false) return }
     let rows = con.fetch_all() ! { assert(false) return }
     assert(rows.length == 3)
-    let first = rows.get(0) !? .{}
+    let first = rows.get(0) ! .{}
     assert((first["name"] ?? mysql.Value.null()).to_string() == "user 5")
     assert((first["score"] ?? mysql.Value.null()).to_float() == 2.5)
     assert((first["small"] ?? mysql.Value.null()).to_int() == -5)
@@ -41,13 +41,13 @@ test "Prepared statements" {
     assert(con.fetch_row(row) ! { assert(false) return })
     con.query("SELECT count(*) AS n FROM prepared_users") ! { assert(false) return }
     let count = con.fetch_all() ! { assert(false) return }
-    assert(((count.get(0) !? .{})["n"] ?? mysql.Value.null()).to_int() == 21)
+    assert(((count.get(0) ! .{})["n"] ?? mysql.Value.null()).to_int() == 21)
 
     let quoted = con.prepare("SELECT age FROM prepared_users WHERE name = :name") ! { assert(false) return }
     quoted.query(.{ "name" => "it's \"quoted\" ?" }) ! { assert(false) return }
     let got = con.fetch_all() ! { assert(false) return }
     assert(got.length == 1)
-    let age = (got.get(0) !? .{})["age"]
+    let age = (got.get(0) ! .{})["age"]
     assert(isset(age))
     if isset(age) : assert(age.is_null())
 
@@ -82,7 +82,7 @@ test "Prepared statements" {
     // Still in sync after the closes
     con.query("SELECT 1 AS one") ! { assert(false) return }
     let one = con.fetch_all() ! { assert(false) return }
-    assert(((one.get(0) !? .{})["one"] ?? mysql.Value.null()).to_int() == 1)
+    assert(((one.get(0) ! .{})["one"] ?? mysql.Value.null()).to_int() == 1)
     con.query("DROP TABLE prepared_users") ! { assert(false) return }
 }
 
@@ -111,7 +111,7 @@ test "Prepared statement errors" {
     let read = con.prepare("SELECT * FROM prepared_ints WHERE a = :a") ! { assert(false) return }
     read.query(.{ "a" => -100 }) ! { assert(false) return }
     let int_rows = con.fetch_all() ! { assert(false) return }
-    let r = int_rows.get(0) !? .{}
+    let r = int_rows.get(0) ! .{}
     assert((r["a"] ?? mysql.Value.null()).to_int() == -100)
     assert((r["b"] ?? mysql.Value.null()).to_int() == 200)
     assert((r["c"] ?? mysql.Value.null()).to_int() == -30000)
@@ -124,5 +124,5 @@ test "Prepared statement errors" {
     let one = con.prepare("SELECT 1 AS v") ! { println(E.message) assert(false) return }
     one.query() ! { assert(false) return }
     let rows = con.fetch_all() ! { assert(false) return }
-    assert(((rows.get(0) !? .{})["v"] ?? mysql.Value.null()).to_int() == 1)
+    assert(((rows.get(0) ! .{})["v"] ?? mysql.Value.null()).to_int() == 1)
 }

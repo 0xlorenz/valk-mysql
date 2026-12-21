@@ -102,7 +102,7 @@ fn print_bytes(data: local &[u8]) {
     let i : uint = 0
     while i < len {
         print("0x")
-        (data.get(i) !? 0).print(16)
+        (data.get(i) ! 0).print(16)
         if ++i < len : print(",")
     }
     print("\n")

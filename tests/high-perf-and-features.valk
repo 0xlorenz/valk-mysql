@@ -60,10 +60,10 @@ test "Zero-copy RowView, fetch_row_values, and stale view safety" {
     let vals = Array[mysql.Value]{}
     assert(con.fetch_row_values(vals) ! { assert(false) return })
     assert(vals.length == 2)
-    assert((vals.get(0) !? mysql.Value.null()).to_int() == 1)
-    assert((vals.get(1) !? mysql.Value.null()).to_string() == "Ada")
+    assert((vals.get(0) ! mysql.Value.null()).to_int() == 1)
+    assert((vals.get(1) ! mysql.Value.null()).to_string() == "Ada")
     assert(con.fetch_row_values(vals) ! { assert(false) return })
-    assert((vals.get(0) !? mysql.Value.null()).to_int() == 2)
+    assert((vals.get(0) ! mysql.Value.null()).to_int() == 2)
     assert(!(con.fetch_row_values(vals) ! { assert(false) return }))
 
     con.exec("DROP TABLE rv_test") ! { assert(false) return }
@@ -131,7 +131,7 @@ test "Positional prepared statements, reusable bind slots, and COM_STMT_SEND_LON
         assert((r1.get_uint(1) ! { assert(false) return }) == 9999999999999999999)
         assert((r1.get_float(2) ! { assert(false) return }) == 3.25)
         let b = r1.get_bytes(3) ! { assert(false) return }
-        assert(b.length == 4 && (b.get(0) !? 0) == 0xDE && (b.get(2) !? 1) == 0x00 && (b.get(3) !? 0) == 0xEF)
+        assert(b.length == 4 && (b.get(0) ! 0) == 0xDE && (b.get(2) ! 1) == 0x00 && (b.get(3) ! 0) == 0xEF)
     }
 
     sel.bind_int(0, 2) ! { assert(false) return }
@@ -213,14 +213,14 @@ test "Protocol commands, metadata accessors, transactions, and multi-resultset b
     con.query("SELECT 1 AS a, 'first' AS label; SELECT 10 AS x, 20 AS y UNION ALL SELECT 30, 40") ! { println(E.message) assert(false) return }
     let rs1 = con.fetch_all() ! { println(E.message) assert(false) return }
     assert(rs1.length == 1)
-    assert(((rs1.get(0) !? .{})["label"] ?? mysql.Value.null()).to_string() == "first")
+    assert(((rs1.get(0) ! .{})["label"] ?? mysql.Value.null()).to_string() == "first")
     assert(con.has_more_results())
 
     assert(con.next_result() ! { println(E.message) assert(false) return })
     let rs2 = con.fetch_all() ! { println(E.message) assert(false) return }
     assert(rs2.length == 2)
-    assert(((rs2.get(0) !? .{})["x"] ?? mysql.Value.null()).to_int() == 10)
-    assert(((rs2.get(1) !? .{})["y"] ?? mysql.Value.null()).to_int() == 40)
+    assert(((rs2.get(0) ! .{})["x"] ?? mysql.Value.null()).to_int() == 10)
+    assert(((rs2.get(1) ! .{})["y"] ?? mysql.Value.null()).to_int() == 40)
     assert(!con.has_more_results())
     assert(!(con.next_result() ! { assert(false) return }))
 

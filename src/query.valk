@@ -171,7 +171,7 @@ extend Connection {
         }
         each expired as k, idx {
             ss.remove(k)
-            let id = ids.get(idx) !? 0
+            let id = ids.get(idx) ! 0
             this.send_stmt_close(id)
         }
     }
@@ -421,7 +421,7 @@ extend Connection {
             s.fill(0, null_bytec)
             let i : uint = 0
             while i < param_count {
-                let is_long = isset(long_data_flags) && (long_data_flags.get(i) !? false)
+                let is_long = isset(long_data_flags) && (long_data_flags.get(i) ! false)
                 let bind = binds.get(i) ! throw .error("Missing bind values", 0, "")
                 if !is_long && bind.type == TYPE.null {
                     let byte_pos = null_start + i / 8
@@ -436,7 +436,7 @@ extend Connection {
             // Write parameter types
             i = 0
             while i < param_count {
-                let is_long = isset(long_data_flags) && (long_data_flags.get(i) !? false)
+                let is_long = isset(long_data_flags) && (long_data_flags.get(i) ! false)
                 if is_long {
                     s.write_u16_le(FIELD_TYPE.LONG_BLOB.to(u16))
                     i++
@@ -463,7 +463,7 @@ extend Connection {
             // Write parameter values (omitting NULLs and params already sent via COM_STMT_SEND_LONG_DATA)
             i = 0
             while i < param_count {
-                let is_long = isset(long_data_flags) && (long_data_flags.get(i) !? false)
+                let is_long = isset(long_data_flags) && (long_data_flags.get(i) ! false)
                 let bind = binds.get(i++) ! throw .error("Missing bind values", 0, "")
                 if is_long || bind.type == TYPE.null : continue
 
@@ -639,7 +639,7 @@ extend Connection {
         let found = this.fetch_row_values(values) !>
         this.stop_query()
         if !found || values.length == 0 : return null
-        return values.get(0) !? null
+        return values.get(0) ! null
     }
 
     /// Fetches the next row into `row`, reusing `row` across calls.
@@ -688,7 +688,7 @@ extend Connection {
             let name = column_names.get(i) ! throw .error("Bug: Missing column name", 0, "")
             i++
 
-            let byte = null_data.get(null_start + byte_pos) !? 0
+            let byte = null_data.get(null_start + byte_pos) ! 0
             if (byte & (1 << bit_pos)) > 0 {
                 row.set(name, Value.null())
                 continue
@@ -719,7 +719,7 @@ extend Connection {
             let full_type = column_types.get(i) ! throw .error("Bug: Missing column type", 0, "")
             i++
 
-            let byte = null_data.get(null_start + byte_pos) !? 0
+            let byte = null_data.get(null_start + byte_pos) ! 0
             if (byte & (1 << bit_pos)) > 0 {
                 out.append(Value.null())
                 continue
@@ -795,10 +795,10 @@ fn decode_text_value(field: local &[u8], full_type: uint) Value {
     }
     if type == FIELD_TYPE.LONGLONG.to(uint) {
         if unsigned {
-            let u = field.to_uint() !? 0
+            let u = field.to_uint() ! 0
             return Value { type: TYPE.uint, uint_value: u }
         }
-        let v = field.to_int() !? 0
+        let v = field.to_int() ! 0
         return Value { type: TYPE.int, int_value: v }
     }
     if type == FIELD_TYPE.LONG.to(uint)
@@ -808,14 +808,14 @@ fn decode_text_value(field: local &[u8], full_type: uint) Value {
     || type == FIELD_TYPE.YEAR.to(uint)
     || type == FIELD_TYPE.BOOL.to(uint) {
         if unsigned {
-            let u = field.to_uint() !? 0
+            let u = field.to_uint() ! 0
             return Value { type: TYPE.int, int_value: u.to(int) }
         }
-        let v = field.to_int() !? 0
+        let v = field.to_int() ! 0
         return Value { type: TYPE.int, int_value: v }
     }
     if type == FIELD_TYPE.FLOAT.to(uint) || type == FIELD_TYPE.DOUBLE.to(uint) {
-        let v = field.to_float() !? 0.0
+        let v = field.to_float() ! 0.0
         return Value { type: TYPE.float, float_value: v }
     }
     if binary {
@@ -918,20 +918,20 @@ fn format_binary_datetime(is_date: bool, body: local &[u8]) String {
     let sec : uint = 0
     let usec : uint = 0
     if len >= 4 {
-        year = (body.get(0) !? 0).to(uint) | ((body.get(1) !? 0).to(uint) << 8)
-        month = (body.get(2) !? 0).to(uint)
-        day = (body.get(3) !? 0).to(uint)
+        year = (body.get(0) ! 0).to(uint) | ((body.get(1) ! 0).to(uint) << 8)
+        month = (body.get(2) ! 0).to(uint)
+        day = (body.get(3) ! 0).to(uint)
     }
     if len >= 7 {
-        hour = (body.get(4) !? 0).to(uint)
-        min = (body.get(5) !? 0).to(uint)
-        sec = (body.get(6) !? 0).to(uint)
+        hour = (body.get(4) ! 0).to(uint)
+        min = (body.get(5) ! 0).to(uint)
+        sec = (body.get(6) ! 0).to(uint)
     }
     if len == 11 {
-        usec = (body.get(7) !? 0).to(uint)
-            | ((body.get(8) !? 0).to(uint) << 8)
-            | ((body.get(9) !? 0).to(uint) << 16)
-            | ((body.get(10) !? 0).to(uint) << 24)
+        usec = (body.get(7) ! 0).to(uint)
+            | ((body.get(8) ! 0).to(uint) << 8)
+            | ((body.get(9) ! 0).to(uint) << 16)
+            | ((body.get(10) ! 0).to(uint) << 24)
     }
     let date = "%{year.to(String).pad_left(4, '0')}-%{month.to(String).pad_left(2, '0')}-%{day.to(String).pad_left(2, '0')}"
     if is_date : return date
@@ -946,22 +946,22 @@ fn format_binary_datetime(is_date: bool, body: local &[u8]) String {
 fn format_binary_time(body: local &[u8]) String {
     let len = body.length
     if len == 0 : return "00:00:00"
-    let negative = (body.get(0) !? 0) == 1
-    let days : uint = (body.get(1) !? 0).to(uint)
-        | ((body.get(2) !? 0).to(uint) << 8)
-        | ((body.get(3) !? 0).to(uint) << 16)
-        | ((body.get(4) !? 0).to(uint) << 24)
-    let hour : uint = (body.get(5) !? 0).to(uint)
-    let min : uint = (body.get(6) !? 0).to(uint)
-    let sec : uint = (body.get(7) !? 0).to(uint)
+    let negative = (body.get(0) ! 0) == 1
+    let days : uint = (body.get(1) ! 0).to(uint)
+        | ((body.get(2) ! 0).to(uint) << 8)
+        | ((body.get(3) ! 0).to(uint) << 16)
+        | ((body.get(4) ! 0).to(uint) << 24)
+    let hour : uint = (body.get(5) ! 0).to(uint)
+    let min : uint = (body.get(6) ! 0).to(uint)
+    let sec : uint = (body.get(7) ! 0).to(uint)
     let total_hours = days * 24 + hour
     let sign = negative ? "-" : ""
     let base = "%{sign}%{total_hours.to(String).pad_left(2, '0')}:%{min.to(String).pad_left(2, '0')}:%{sec.to(String).pad_left(2, '0')}"
     if len == 12 {
-        let usec : uint = (body.get(8) !? 0).to(uint)
-            | ((body.get(9) !? 0).to(uint) << 8)
-            | ((body.get(10) !? 0).to(uint) << 16)
-            | ((body.get(11) !? 0).to(uint) << 24)
+        let usec : uint = (body.get(8) ! 0).to(uint)
+            | ((body.get(9) ! 0).to(uint) << 8)
+            | ((body.get(10) ! 0).to(uint) << 16)
+            | ((body.get(11) ! 0).to(uint) << 24)
         return base + "." + usec.to(String).pad_left(6, '0')
     }
     return base
