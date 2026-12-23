@@ -255,3 +255,7 @@ with user `test` and password `root`. The tests create and use `valk_mysql_tests
 `docs/api.md` and `docs/api-full.md`, `make example` builds and runs the local example,
 and `valk build ./bench --run` runs the benchmark. Override the compiler with
 `make vc=/path/to/valk test`.
+
+## License
+
+[MIT](LICENSE).
