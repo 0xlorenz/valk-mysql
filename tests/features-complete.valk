@@ -1,0 +1,759 @@
+use mysql
+use sql
+use valk.compress
+use valk.fs
+use valk.io
+use valk.net
+use valk.time
+
+class ScanUser {
+    id: int
+    name: String
+    score: float
+    active: bool
+    note: ?String (null)
+}
+
+test "Wire compression: zlib, zstd, auto, and connection attributes" {
+    let port = test_port()
+    // 1. zlib compression
+    let cz = mysql.connect_options(mysql.ConnectOptions {
+        host: "127.0.0.1"
+        port: port
+        user: "test"
+        password: "root"
+        ssl: mysql.SslOptions { mode: mysql.SslMode.disable }
+        compression: mysql.CompressionMode.zlib
+        connect_attrs: .{ "app_name" => "valk_test_suite" }
+    }) ! { println(E.message) assert(false) return }
+    defer cz.close()
+
+    assert(cz.compression_enabled())
+    assert(cz.compression_mode == mysql.CompressionMode.zlib)
+
+    // Small payload (< 50 bytes, uncompressed inside compressed frame)
+    let small = cz.query_scalar("SELECT 42") ! { println(E.message) assert(false) return }
+    assert(isset(small) && small.to_int() == 42)
+
+    // Large compressible payload (> 100 KiB, exercises zlib compress + decompress in both directions)
+    let big = "hello-mysql-zlib-compression-".repeat(4000)
+    let big_stmt = cz.prepare("SELECT :v AS echoed, LENGTH(:v) AS len") ! { println(E.message) assert(false) return }
+    defer big_stmt.close()
+    big_stmt.query(.{ "v" => big }) ! { println(E.message) assert(false) return }
+    let big_row = cz.fetch_one() ! { println(E.message) assert(false) return }
+    assert(isset(big_row))
+    if isset(big_row) {
+        assert((big_row["echoed"] ?? mysql.Value.null()).to_string() == big)
+        assert((big_row["len"] ?? mysql.Value.null()).to_int() == big.length.to(int))
+    }
+
+    // Verify CLIENT_CONNECT_ATTRS arrived on server when performance_schema is enabled (MySQL 8)
+    let ps_on = cz.query_scalar("SELECT @@performance_schema") ! null
+    if isset(ps_on) && ps_on.to_int() == 1 {
+        let attrs = cz.query_all("SELECT ATTR_NAME, ATTR_VALUE FROM performance_schema.session_connect_attrs WHERE PROCESSLIST_ID = CONNECTION_ID()") ! {
+            println(E.message)
+            assert(false)
+            return
+        }
+        let found_name = false
+        let found_ver = false
+        let found_custom = false
+        each attrs as r {
+            let k = (r["ATTR_NAME"] ?? mysql.Value.null()).to_string()
+            let v = (r["ATTR_VALUE"] ?? mysql.Value.null()).to_string()
+            if k == "_client_name" && v == "valk-mysql" : found_name = true
+            if k == "_client_version" && v == "0.10.3" : found_ver = true
+            if k == "app_name" && v == "valk_test_suite" : found_custom = true
+        }
+        assert(found_name)
+        assert(found_ver)
+        assert(found_custom)
+    }
+
+    // 2. zstd compression via URL (negotiated when server advertises CLIENT_ZSTD_COMPRESSION_ALGORITHM, e.g. MySQL 8)
+    let cs = mysql.connect_url("mysql://test:root@127.0.0.1:%{port}/?ssl-mode=disable&compress=zstd&zstd_level=3") ! {
+        println(E.message)
+        assert(false)
+        return
+    }
+    defer cs.close()
+
+    if !cs.is_mariadb {
+        assert(cs.compression_enabled())
+        assert(cs.compression_mode == mysql.CompressionMode.zstd)
+    }
+    let s1 = cs.query_scalar("SELECT REPEAT('Z', 120000)") ! { println(E.message) assert(false) return }
+    assert(isset(s1) && s1.to_string().length == 120000)
+
+    // Prepared statement with large round-trip
+    let ps = cs.prepare_positional("SELECT ? AS payload") ! { println(E.message) assert(false) return }
+    defer ps.close()
+    ps.bind_string(0, big) ! { assert(false) return }
+    ps.query_bound() ! { println(E.message) assert(false) return }
+    let r = cs.fetch_scalar() ! { println(E.message) assert(false) return }
+    assert(isset(r) && r.to_string() == big)
+
+    // 3. auto compression mode (zstd on MySQL 8, zlib on MariaDB)
+    let ca = mysql.connect_url("mysql://test:root@127.0.0.1:%{port}/?ssl-mode=disable&compression=auto") ! {
+        println(E.message)
+        assert(false)
+        return
+    }
+    defer ca.close()
+    assert(ca.compression_enabled())
+    let a1 = ca.query_scalar("SELECT 7 * 6") ! { assert(false) return }
+    assert(isset(a1) && a1.to_int() == 42)
+}
+
+test "Transactions: isolation levels, READ ONLY, savepoints, with_transaction, with_savepoint" {
+    let con = connect() ! { println(E.message) assert(false) return }
+    defer con.close()
+
+    con.exec("DROP TABLE IF EXISTS tx_adv") ! { assert(false) return }
+    con.exec("CREATE TABLE tx_adv (id int PRIMARY KEY, v varchar(32))") ! { assert(false) return }
+
+    // 1. READ ONLY transaction rejects writes (error 1792)
+    let ro_rejected = false
+    con.with_transaction(fn(c: mysql.Connection) !mysql.Error {
+        let iso = c.query_scalar("SELECT @@SESSION.transaction_isolation") !>
+        assert(isset(iso))
+        c.exec("INSERT INTO tx_adv VALUES (1, 'nope')") !>
+    }, mysql.TxOptions {
+        isolation: mysql.IsolationLevel.serializable
+        read_only: true
+    }) ! {
+        ro_rejected = E.error_code == 1792
+    }
+    assert(ro_rejected)
+    assert(!con.in_transaction)
+
+    // 2. with_transaction + with_savepoint partial rollback
+    let outer_counts = Array[int]{}
+    con.with_transaction(fn(c: mysql.Connection) !mysql.Error {
+        c.exec("INSERT INTO tx_adv VALUES (1, 'outer')") !>
+
+        // Inner savepoint succeeds
+        c.with_savepoint("sp_ok", fn(sc: mysql.Connection) !mysql.Error {
+            sc.exec("INSERT INTO tx_adv VALUES (2, 'kept')") !>
+        }) !>
+
+        // Inner savepoint fails and rolls back only its own work
+        let inner_failed = false
+        c.with_savepoint("sp_fail", fn(sc: mysql.Connection) !mysql.Error {
+            sc.exec("INSERT INTO tx_adv VALUES (3, 'reverted')") !>
+            sc.exec("INSERT INTO tx_adv VALUES (1, 'dup_pk')") !>
+        }) ! {
+            inner_failed = E.error_code == 1062
+        }
+        assert(inner_failed)
+
+        // Manual savepoint / rollback_to / release_savepoint
+        c.savepoint("sp_manual") !>
+        c.exec("INSERT INTO tx_adv VALUES (4, 'manual_reverted')") !>
+        c.rollback_to("sp_manual") !>
+        c.release_savepoint("sp_manual") !>
+
+        let cnt = c.query_scalar("SELECT COUNT(*) FROM tx_adv") !>
+        if isset(cnt) : outer_counts.append(cnt.to_int())
+    }, mysql.TxOptions {
+        isolation: mysql.IsolationLevel.read_committed
+        consistent_snapshot: true
+    }) ! {
+        println(E.message)
+        assert(false)
+        return
+    }
+    assert(!con.in_transaction)
+    assert((outer_counts.get(0) ! 0) == 2)
+
+    let total = con.query_scalar("SELECT COUNT(*) FROM tx_adv") ! { assert(false) return }
+    assert(isset(total) && total.to_int() == 2)
+
+    con.exec("DROP TABLE tx_adv") ! { assert(false) return }
+}
+
+test "Server-side cursors (COM_STMT_FETCH), COM_STMT_RESET, batch exec, and statement metadata" {
+    let con = connect() ! { println(E.message) assert(false) return }
+    defer con.close()
+
+    con.exec("DROP TABLE IF EXISTS cursor_test") ! { assert(false) return }
+    con.exec("CREATE TABLE cursor_test (id int PRIMARY KEY, label varchar(32))") ! { assert(false) return }
+
+    // 1. Batch positional insert
+    let ins_pos = con.prepare_positional("INSERT INTO cursor_test (id, label) VALUES (?, ?)") ! { println(E.message) assert(false) return }
+    defer ins_pos.close()
+    assert(ins_pos.param_count == 2)
+    assert(ins_pos.column_count == 0)
+
+    let batch = Array[Array[mysql.Value]]{}
+    let i : int = 1
+    while i <= 10 {
+        batch.append(Array[mysql.Value]{ mysql.Value.of_int(i), mysql.Value.of_string("item-" + i) })
+        i++
+    }
+    let affected = ins_pos.run_batch(batch.view()) ! { println(E.message) assert(false) return }
+    assert(affected == 10)
+
+    // 2. Batch named insert
+    let ins_named = con.prepare("INSERT INTO cursor_test (id, label) VALUES (:id, :label)") ! { println(E.message) assert(false) return }
+    defer ins_named.close()
+    let named_batch = Array[Map[?mysql.Value]]{
+        .{ "id" => 11, "label" => "item-11" },
+        .{ "id" => 12, "label" => "item-12" }
+    }
+    let affected2 = ins_named.run_batch_named(named_batch.view()) ! { println(E.message) assert(false) return }
+    assert(affected2 == 2)
+
+    // 3. Server-side cursor with fetch_size = 3 across 10 rows (non-multiple)
+    let sel = con.prepare_positional("SELECT id, label FROM cursor_test WHERE id <= ? ORDER BY id") ! { println(E.message) assert(false) return }
+    defer sel.close()
+    assert(sel.column_count == 2)
+    let cnames = sel.column_names()
+    assert(cnames.length == 2 && (cnames.get(0) ! "") == "id" && (cnames.get(1) ! "") == "label")
+
+    sel.set_fetch_size(3)
+    sel.bind_int(0, 10) ! { assert(false) return }
+    let ids = Array[int]{}
+    let seen = sel.each_row_bound(fn(rv: mysql.RowView) bool !mysql.Error {
+        ids.append(rv.get_int(0) !>)
+        return true
+    }) ! { println(E.message) assert(false) return }
+    assert(seen == 10)
+    let sum : int = 0
+    each ids as v : sum += v
+    assert(sum == 55)
+
+    // 4. Exact multiple of fetch_size (9 rows, fetch_size = 3)
+    sel.bind_int(0, 9) ! { assert(false) return }
+    sel.query_bound() ! { println(E.message) assert(false) return }
+    let rows9 = con.fetch_all() ! { println(E.message) assert(false) return }
+    assert(rows9.length == 9)
+
+    // 5. Empty result set via cursor
+    sel.bind_int(0, 0) ! { assert(false) return }
+    sel.query_bound() ! { println(E.message) assert(false) return }
+    let rows0 = con.fetch_all() ! { println(E.message) assert(false) return }
+    assert(rows0.length == 0)
+
+    // 6. Early break on open cursor cleans up via COM_STMT_RESET and leaves connection usable
+    sel.bind_int(0, 12) ! { assert(false) return }
+    let early = sel.each_row_bound(fn(rv: mysql.RowView) bool !mysql.Error {
+        let id = rv.get_int(0) !>
+        return id < 2
+    }) ! { println(E.message) assert(false) return }
+    assert(early == 2)
+
+    let check = con.query_scalar("SELECT COUNT(*) FROM cursor_test") ! { println(E.message) assert(false) return }
+    assert(isset(check) && check.to_int() == 12)
+
+    // 7. COM_STMT_RESET discards buffered COM_STMT_SEND_LONG_DATA
+    ins_pos.send_long_data_chunk(1, "aborted-long-data") ! { println(E.message) assert(false) return }
+    ins_pos.reset() ! { println(E.message) assert(false) return }
+    ins_pos.bind_int(0, 13) ! { assert(false) return }
+    ins_pos.bind_string(1, "after-reset") ! { assert(false) return }
+    assert((ins_pos.run_bound() ! { println(E.message) assert(false) return }) == 1)
+    let after = con.query_scalar("SELECT label FROM cursor_test WHERE id = 13") ! { assert(false) return }
+    assert(isset(after) && after.to_string() == "after-reset")
+
+    con.exec("DROP TABLE cursor_test") ! { assert(false) return }
+}
+
+test "Stored procedure CALL with OUT parameters and multiple result sets" {
+    let con = connect() ! { println(E.message) assert(false) return }
+    defer con.close()
+
+    con.exec("DROP PROCEDURE IF EXISTS sp_multi_out") ! { println(E.message) assert(false) return }
+    con.exec("CREATE PROCEDURE sp_multi_out(IN base INT, OUT doubled INT)
+    BEGIN
+        SELECT base AS first_val;
+        SELECT base + 1 AS second_val UNION ALL SELECT base + 2;
+        SET doubled = base * 2;
+    END") ! { println(E.message) assert(false) return }
+
+    // 1. Text protocol CALL
+    con.query("CALL sp_multi_out(10, @out_res)") ! { println(E.message) assert(false) return }
+    let rs1 = con.fetch_all() ! { println(E.message) assert(false) return }
+    assert(rs1.length == 1)
+    assert(((rs1.get(0) ! .{})["first_val"] ?? mysql.Value.null()).to_int() == 10)
+    assert(con.has_more_results())
+
+    assert(con.next_result() ! { println(E.message) assert(false) return })
+    let rs2 = con.fetch_all() ! { println(E.message) assert(false) return }
+    assert(rs2.length == 2)
+    assert(((rs2.get(1) ! .{})["second_val"] ?? mysql.Value.null()).to_int() == 12)
+    assert(!(con.next_result() ! { println(E.message) assert(false) return }))
+
+    let out_v = con.query_scalar("SELECT @out_res") ! { println(E.message) assert(false) return }
+    assert(isset(out_v) && out_v.to_int() == 20)
+
+    // 2. Prepared statement CALL with OUT parameter resultset
+    let call_stmt = con.prepare_positional("CALL sp_multi_out(?, ?)") ! { println(E.message) assert(false) return }
+    defer call_stmt.close()
+    call_stmt.bind_int(0, 7) ! { assert(false) return }
+    call_stmt.bind_null(1) ! { assert(false) return }
+    call_stmt.query_bound() ! { println(E.message) assert(false) return }
+    let p_rs1 = con.fetch_all() ! { println(E.message) assert(false) return }
+    assert(p_rs1.length == 1)
+    assert(con.next_result() ! { println(E.message) assert(false) return })
+    let p_rs2 = con.fetch_all() ! { println(E.message) assert(false) return }
+    assert(p_rs2.length == 2)
+    // Next result set carries the OUT param value (SERVER_PS_OUT_PARAMS)
+    assert(con.next_result() ! { println(E.message) assert(false) return })
+    let p_out = con.fetch_all() ! { println(E.message) assert(false) return }
+    assert(con.is_out_params())
+    assert(p_out.length == 1)
+    assert(((p_out.get(0) ! .{})["doubled"] ?? mysql.Value.null()).to_int() == 14)
+    assert(!(con.next_result() ! { println(E.message) assert(false) return }))
+
+    con.exec("DROP PROCEDURE sp_multi_out") ! { assert(false) return }
+}
+
+test "COM_CHANGE_USER, set_session_vars, max_execution_time, kill_query, info, and streaming helpers" {
+    let con = mysql.connect_options(mysql.ConnectOptions {
+        host: "127.0.0.1"
+        port: test_port()
+        user: "test"
+        password: "root"
+        ssl: mysql.SslOptions { mode: mysql.SslMode.disable }
+        compression: mysql.CompressionMode.zlib
+        max_execution_time_ms: 2000
+        session_vars: .{ "wait_timeout" => 600 }
+    }) ! { println(E.message) assert(false) return }
+    defer con.close()
+
+    let wt = con.query_scalar("SELECT @@SESSION.wait_timeout") ! { println(E.message) assert(false) return }
+    assert(isset(wt) && wt.to_int() == 600)
+    if con.is_mariadb {
+        let mst = con.query_scalar("SELECT @@SESSION.max_statement_time") ! { println(E.message) assert(false) return }
+        assert(isset(mst) && mst.to_float() == 2.0)
+    } else {
+        let met = con.query_scalar("SELECT @@SESSION.max_execution_time") ! { println(E.message) assert(false) return }
+        assert(isset(met) && met.to_int() == 2000)
+    }
+
+    // Invalid session variable name rejected safely
+    let bad_var = false
+    con.set_session_vars(.{ "wait_timeout; DROP TABLE x" => 1 }) ! { bad_var = true }
+    assert(bad_var)
+
+    // COM_CHANGE_USER (also over zlib compression!) resets session variables
+    con.exec("CREATE DATABASE IF NOT EXISTS valk_mysql_tests") ! { assert(false) return }
+    con.exec("SET @before_change = 99") ! { assert(false) return }
+    con.change_user("test", "root", "valk_mysql_tests") ! { println(E.message) assert(false) return }
+    let after_change = con.query_scalar("SELECT @before_change") ! { println(E.message) assert(false) return }
+    assert(isset(after_change) && after_change.is_null())
+    let cur_db = con.query_scalar("SELECT DATABASE()") ! { assert(false) return }
+    assert(isset(cur_db) && cur_db.to_string() == "valk_mysql_tests")
+
+    // Query execution timeout (MySQL error 3024 / MariaDB error 1969)
+    con.set_max_execution_time(100) ! { println(E.message) assert(false) return }
+    let timed_out = false
+    con.query_all("SELECT SLEEP(1) FROM (SELECT 1 UNION ALL SELECT 2) t") ! {
+        timed_out = E.error_code == 3024 || E.error_code == 1969
+    }
+    assert(timed_out)
+    // Also verify valk-sql maps 3024 / 1969 to sql.Error.timeout
+    let db_timeout = mysql.database(con)
+    let sql_timed_out = false
+    db_timeout.all("SELECT SLEEP(1) FROM (SELECT 1 UNION ALL SELECT 2) t") ! {
+        sql_timed_out = E is .timeout
+    }
+    assert(sql_timed_out)
+    con.set_max_execution_time(0) ! { assert(false) return }
+
+    // kill_query from a second connection
+    let slow_con = connect() ! { assert(false) return }
+    defer slow_con.close()
+    let target_id = slow_con.connection_id
+
+    let killer = co fn() bool {
+        let ctrl = connect() ! return false
+        defer ctrl.close()
+        // Wait briefly for SLEEP(5) to start on slow_con
+        let tries = 0
+        while tries++ < 50 {
+            let state = ctrl.query_scalar("SELECT INFO FROM information_schema.PROCESSLIST WHERE ID = :id", .{ "id" => target_id }) ! null
+            if isset(state) && state.to_string().contains("SLEEP") {
+                ctrl.kill_query(target_id) ! return false
+                return true
+            }
+            time.sleep_ms(20)
+        }
+        return false
+    }()
+
+    let killed_code : uint = 0
+    slow_con.query_scalar("SELECT SLEEP(5)") ! {
+        killed_code = E.error_code
+    }
+    assert(await killer)
+    // MySQL returns 1317 (ER_QUERY_INTERRUPTED) or 0 if SLEEP returned 1 immediately
+    assert(killed_code == 1317 || killed_code == 0)
+    // Connection stays usable after KILL QUERY
+    let alive = slow_con.query_scalar("SELECT 1") ! { println(E.message) assert(false) return }
+    assert(isset(alive) && alive.to_int() == 1)
+
+    // info string + convenience helpers (query_all, query_one, each_row, each_row_map)
+    con.exec("DROP TABLE IF EXISTS stream_helpers") ! { assert(false) return }
+    con.exec("CREATE TABLE stream_helpers (id int PRIMARY KEY, v varchar(20))") ! { assert(false) return }
+    con.exec("INSERT INTO stream_helpers VALUES (1, 'a'), (2, 'b'), (3, 'c')") ! { assert(false) return }
+    assert(con.info.contains("Records: 3"))
+
+    let all = con.query_all("SELECT id, v FROM stream_helpers ORDER BY id") ! { assert(false) return }
+    assert(all.length == 3)
+    let one = con.query_one("SELECT id, v FROM stream_helpers WHERE id = :id", .{ "id" => 2 }) ! { assert(false) return }
+    assert(isset(one) && ((one["v"] ?? mysql.Value.null()).to_string() == "b"))
+
+    let view_ids = Array[int]{}
+    let view_seen = con.each_row("SELECT id, v FROM stream_helpers ORDER BY id", null, fn(rv: mysql.RowView) bool !mysql.Error {
+        let id = rv.get_int(0) !>
+        view_ids.append(id)
+        return id < 2
+    }) ! { println(E.message) assert(false) return }
+    assert(view_seen == 2)
+    assert(view_ids.length == 2 && (view_ids.get(0) ! 0) + (view_ids.get(1) ! 0) == 3)
+
+    let map_seen = con.each_row_map("SELECT id, v FROM stream_helpers ORDER BY id", null, fn(row: Map[mysql.Value]) bool !mysql.Error {
+        return (row["id"] ?? mysql.Value.null()).to_int() < 3
+    }) ! { println(E.message) assert(false) return }
+    assert(map_seen == 3)
+
+    con.exec("DROP TABLE stream_helpers") ! { assert(false) return }
+}
+
+test "LOAD DATA LOCAL INFILE: streaming reader, handler, allowlist, and rejection safety" {
+    let admin = connect() ! { println(E.message) assert(false) return }
+    defer admin.close()
+    admin.exec("SET GLOBAL local_infile = 1") ! { println(E.message) assert(false) return }
+    admin.exec("DROP TABLE IF EXISTS infile_test") ! { assert(false) return }
+    admin.exec("CREATE TABLE infile_test (id int PRIMARY KEY, name varchar(50))") ! { assert(false) return }
+
+    let con = mysql.connect_options(mysql.ConnectOptions {
+        host: "127.0.0.1"
+        port: test_port()
+        user: "test"
+        password: "root"
+        db: "valk_mysql_tests"
+        allow_local_infile: true
+    }) ! { println(E.message) assert(false) return }
+    defer con.close()
+
+    // 1. In-memory io.Reader (no disk touch)
+    let csv = "1,Ada\n2,Grace\n3,Linus\n"
+    con.register_infile_reader("virtual_users.csv", ByteReader.new(csv))
+    let loaded = con.exec("LOAD DATA LOCAL INFILE 'virtual_users.csv' INTO TABLE infile_test FIELDS TERMINATED BY ',' LINES TERMINATED BY '\n'") ! {
+        println(E.message)
+        assert(false)
+        return
+    }
+    assert(loaded == 3)
+    assert(con.info.contains("Records: 3"))
+
+    // 2. Unregistered file is rejected safely and keeps connection in sync
+    let rejected = false
+    con.exec("LOAD DATA LOCAL INFILE '/etc/passwd' INTO TABLE infile_test FIELDS TERMINATED BY ','") ! {
+        rejected = E.message.contains("rejected")
+    }
+    assert(rejected)
+    let still_ok = con.query_scalar("SELECT COUNT(*) FROM infile_test") ! { println(E.message) assert(false) return }
+    assert(isset(still_ok) && still_ok.to_int() == 3)
+
+    // 3. Dynamic handler callback
+    con.register_infile_handler(fn(name: String) io.Reader !mysql.Error {
+        if name == "dynamic.csv" : return ByteReader.new("4,Ken\n5,Dennis\n")
+        throw .error("denied by handler: " + name, 0, "")
+    })
+    let loaded2 = con.exec("LOAD DATA LOCAL INFILE 'dynamic.csv' INTO TABLE infile_test FIELDS TERMINATED BY ',' LINES TERMINATED BY '\n'") ! {
+        println(E.message)
+        assert(false)
+        return
+    }
+    assert(loaded2 == 2)
+
+    // 4. Explicit allowlisted temp file
+    let dir = fs.create_temp_dir("valk-mysql-infile-") ! { assert(false) return }
+    defer fs.delete_all(dir) _
+    let csv_path = fs.add(dir, "extra.csv")
+    fs.write(csv_path, "6,Barbara\n") ! { assert(false) return }
+    con.clear_infile_handlers()
+    con.allow_infile_path(csv_path)
+    let loaded3 = con.exec("LOAD DATA LOCAL INFILE " + mysql.quote_string(csv_path) + " INTO TABLE infile_test FIELDS TERMINATED BY ',' LINES TERMINATED BY '\n'") ! {
+        println(E.message)
+        assert(false)
+        return
+    }
+    assert(loaded3 == 1)
+
+    let total = con.query_scalar("SELECT COUNT(*) FROM infile_test") ! { assert(false) return }
+    assert(isset(total) && total.to_int() == 6)
+
+    con.exec("DROP TABLE infile_test") ! { assert(false) return }
+}
+
+test "escape_string, quote_string, quote_identifier, and _into variants" {
+    assert(mysql.escape_string("plain_text") == "plain_text")
+    assert(mysql.escape_string("a'b\"c\\d\ne\rf") == "a\\'b\\\"c\\\\d\\ne\\rf")
+    let raw : [u8 x 4] = { 'x', 0x00, 0x1A, 'y' }
+    assert(mysql.escape_string(&raw) == "x\\0\\Zy")
+    assert(mysql.quote_string("it's") == "'it\\'s'")
+
+    let buf = ByteBuffer.new()
+    let n1 = mysql.escape_string_into("a'b", buf) ! { assert(false) return }
+    assert(n1 == 4 && buf.to_string() == "a\\'b")
+
+    buf.clear()
+    let n2 = mysql.quote_string_into("hi'there", buf) ! { assert(false) return }
+    assert(n2 == 11 && buf.to_string() == "'hi\\'there'")
+
+    assert(mysql.quote_identifier("users") == "`users`")
+    assert(mysql.quote_identifier("mydb.users") == "`mydb`.`users`")
+    assert(mysql.quote_identifier("weird`name") == "`weird``name`")
+
+    buf.clear()
+    let n3 = mysql.quote_identifier_into("a.b`c", buf) ! { assert(false) return }
+    assert(n3 == 10 && buf.to_string() == "`a`.`b``c`")
+}
+
+test "valk-sql 0.5.4 ColumnarRows and RowScanner[T] fast scanning" {
+    let con = connect() ! { println(E.message) assert(false) return }
+    let db = mysql.database(con)
+    defer db.close()
+
+    db.exec("DROP TABLE IF EXISTS sql_columnar_users") ! { assert(false) return }
+    db.exec("CREATE TABLE sql_columnar_users (id int PRIMARY KEY, name varchar(50), score double, active tinyint(1), note varchar(50))") ! {
+        println(E.message)
+        assert(false)
+        return
+    }
+    db.exec("INSERT INTO sql_columnar_users VALUES (1, 'Ada', 9.5, 1, 'lead'), (2, 'Bob', 4.25, 0, NULL)") ! { assert(false) return }
+
+    // Direct ColumnarRows via RowScanner[ScanUser]
+    let rows = db.query("SELECT id, name, score, active, note FROM sql_columnar_users ORDER BY id") ! { println(E.message) assert(false) return }
+    let scanner = sql.RowScanner[ScanUser].new()
+    let col_rows = mysql.columnar_rows(rows)
+    assert(isset(col_rows))
+    if isset(col_rows) {
+        let users = scanner.scan_columnar_all(col_rows) ! { println(E.message) assert(false) return }
+        assert(users.length == 2)
+        let u1 = users.get(0) ! { assert(false) return }
+        assert(u1.id == 1 && u1.name == "Ada" && u1.score == 9.5 && u1.active && (u1.note ?? "") == "lead")
+        let u2 = users.get(1) ! { assert(false) return }
+        assert(u2.id == 2 && u2.name == "Bob" && u2.score == 4.25 && !u2.active && !isset(u2.note))
+    }
+
+    // Streaming each_columnar_row
+    let rows2 = db.query("SELECT id, name, score, active, note FROM sql_columnar_users ORDER BY id") ! { assert(false) return }
+    let col_rows2 = mysql.columnar_rows(rows2)
+    assert(isset(col_rows2))
+    if isset(col_rows2) {
+        let names = Array[String]{}
+        let seen = scanner.each_columnar_row(col_rows2, fn(u: ScanUser) bool !sql.Error {
+            names.append(u.name)
+            return true
+        }) ! { println(E.message) assert(false) return }
+        assert(seen == 2)
+        assert((names.get(0) ! "") == "Ada" && (names.get(1) ! "") == "Bob")
+    }
+
+    // Also verify valk-sql 0.5.4 db.all_to / db.scalar / db.with_tx
+    let count = db.scalar[int]("SELECT COUNT(*) FROM sql_columnar_users") ! { println(E.message) assert(false) return }
+    assert(count == 2)
+    let mapped = db.all_to[ScanUser]("SELECT id, name, score, active, note FROM sql_columnar_users ORDER BY id") ! { println(E.message) assert(false) return }
+    assert(mapped.length == 2)
+
+    db.exec("DROP TABLE sql_columnar_users") ! { assert(false) return }
+}
+
+#if OS != "win"
+test "Mock protocol: mysql_clear_password, verify_ca URL parsing, and new DSN parameters" {
+    // 1. Parse URL with verify_ca, server_name, compression, zstd_level, allow_cleartext_passwords, allow_local_infile, max_execution_time_ms
+    let opts = mysql.parse_url("mysql://u:p@127.0.0.1:3306/app?ssl-mode=verify_ca&ssl-server-name=db.internal&compress=zstd&zstd_level=5&allow_cleartext_passwords=true&allow_local_infile=true&max_execution_time_ms=1500") ! {
+        println(E.message)
+        assert(false)
+        return
+    }
+    assert(opts.ssl.mode == mysql.SslMode.verify_ca)
+    assert((opts.ssl.server_name ?? "") == "db.internal")
+    assert(opts.compression == mysql.CompressionMode.zstd)
+    assert(opts.zstd_level == 5)
+    assert(opts.allow_cleartext_passwords)
+    assert(opts.allow_local_infile)
+    assert(opts.max_execution_time_ms == 1500)
+
+    // 2. mysql_clear_password over plain TCP: refused by default, accepted when opted in
+    let tcp_srv = net.tcp_server("127.0.0.1", 0) ! { assert(false) return }
+    defer tcp_srv.close() _
+    let addr = tcp_srv.local_address() ! { assert(false) return }
+    let port = addr.port.to(u32)
+
+    let t_refuse = co fn() bool {
+        let peer = tcp_srv.accept(2000) ! return false
+        defer peer.close() _
+        let g = mock_greeting(0x8201, 0x0128, "mysql_clear_password", "abcdefghijkl")
+        return mysql_send_packet(peer, 0, g)
+    }()
+
+    let refused_clear = false
+    mysql.connect("127.0.0.1", "alice", "secret", null, port, mysql.SslMode.disable) ! {
+        refused_clear = E is .handshake
+    }
+    assert(refused_clear)
+    assert(await t_refuse)
+
+    let t_allow = co fn() String {
+        let peer = tcp_srv.accept(2000) ! return ""
+        defer peer.close() _
+        let g = mock_greeting(0x8201, 0x0128, "mysql_clear_password", "abcdefghijkl")
+        if !mysql_send_packet(peer, 0, g) : return ""
+        let _, pkt = mock_read_packet(peer) ! return ""
+        let r = ByteReader.new(pkt)
+        r.skip(4 + 4 + 1 + 23)
+        let _ = r.read_cstring() // user
+        let alen = r.read_byte().to(uint)
+        let got = r.read_string(alen)
+        mysql_send_packet(peer, 2, mock_ok_packet())
+        return got
+    }()
+
+    let c_allow = mysql.connect_options(mysql.ConnectOptions {
+        host: "127.0.0.1"
+        port: port
+        user: "alice"
+        password: "secret"
+        ssl: mysql.SslOptions { mode: mysql.SslMode.disable }
+        allow_cleartext_passwords: true
+    }) ! { println(E.message) assert(false) return }
+    c_allow.close()
+    let clear_bytes = await t_allow
+    assert(clear_bytes == "secret\0")
+
+    // 3. mysql_clear_password over Unix socket works without allow_cleartext_passwords
+    let dir = fs.create_temp_dir("valk-mysql-clear-") ! { assert(false) return }
+    defer fs.delete_all(dir) _
+    let sock_path = fs.add(dir, "clear.sock")
+    let srv = net.unix_server(sock_path, true) ! { assert(false) return }
+    defer srv.close() _
+
+    let t_unix = co fn() String {
+        let peer = srv.accept(2000) ! return ""
+        defer peer.close() _
+        let g = mock_greeting(0x8201, 0x0128, "mysql_clear_password", "abcdefghijkl")
+        if !mysql_send_packet(peer, 0, g) : return ""
+        let _, pkt = mock_read_packet(peer) ! return ""
+        let r = ByteReader.new(pkt)
+        r.skip(4 + 4 + 1 + 23)
+        let _ = r.read_cstring() // user
+        let alen = r.read_byte().to(uint)
+        let got = r.read_string(alen)
+        mysql_send_packet(peer, 2, mock_ok_packet())
+        return got
+    }()
+
+    let c_unix = mysql.connect_unix(sock_path, "alice", "unix-pw", null) ! { println(E.message) assert(false) return }
+    c_unix.close()
+    assert((await t_unix) == "unix-pw\0")
+
+    // 4. verify_ca rejected over Unix socket and against untrusted self-signed cert on MySQL 8
+    let unix_vca = false
+    mysql.connect(sock_path, "alice", "pw", null, 3306, mysql.SslMode.verify_ca) ! {
+        unix_vca = E is .connect
+    }
+    assert(unix_vca)
+
+    let vca_refused = ""
+    mysql.connect("127.0.0.1", "test", "root", null, test_port(), mysql.SslMode.verify_ca) ! { vca_refused = E.message }
+    assert(vca_refused.starts_with("Failed to establish SSL connection"))
+}
+
+test "Mock protocol: zstd compressed framing and CLIENT_CONNECT_ATTRS encoding" {
+    let dir = fs.create_temp_dir("valk-mysql-zstd-") ! { assert(false) return }
+    defer fs.delete_all(dir) _
+    let sock_path = fs.add(dir, "zstd.sock")
+    let srv = net.unix_server(sock_path, true) ! { assert(false) return }
+    defer srv.close() _
+
+    let t_srv = co fn() String {
+        let peer = srv.accept(2000) ! return "accept_err"
+        defer peer.close() _
+        // Advertise CLIENT_CONNECT_ATTRS (1<<20 -> 0x0010 in hi) + CLIENT_ZSTD_COMPRESSION_ALGORITHM (1<<26 -> 0x0400 in hi)
+        // + CLIENT_PLUGIN_AUTH (0x0008) + CLIENT_LENENC (0x0020) + CLIENT_DEPRECATE_EOF (0x0100) = 0x0538
+        let g = mock_greeting(0x8201, 0x0538, "mysql_native_password", "abcdefghijkl")
+        if !mysql_send_packet(peer, 0, g) : return "greet_err"
+        let _, pkt = mock_read_packet(peer) ! return "hs_err"
+        let r = ByteReader.new(pkt)
+        let ccaps = r.read_u32_le()
+        if (ccaps & (1 << 20)) == 0 : return "no_attrs_cap"
+        if (ccaps & (1 << 26)) == 0 : return "no_zstd_cap"
+        r.skip(4 + 1 + 23)
+        let _ = r.read_cstring() // user
+        let alen = r.read_byte().to(uint)
+        r.skip(alen)
+        let _ = r.read_cstring() // plugin
+        let attr_len = r.read_byte().to(uint)
+        let attrs_raw = r.read_string(attr_len)
+        let zstd_lvl = r.read_byte()
+        if !attrs_raw.contains("_client_name") || !attrs_raw.contains("valk-mysql") || !attrs_raw.contains("custom_k") {
+            return "bad_attrs"
+        }
+        if zstd_lvl != 4 : return "bad_lvl"
+
+        // Handshake OK (uncompressed)
+        if !mysql_send_packet(peer, 2, mock_ok_packet()) : return "ok_err"
+
+        // Read compressed COM_QUERY packet (7-byte header)
+        let hdr = ByteBuffer.new(7)
+        if !mock_read_n(peer, hdr, 7) : return "chdr_err"
+        let clen : uint = hdr[0].to(uint) | (hdr[1].to(uint) << 8) | (hdr[2].to(uint) << 16)
+        let cseq = hdr[3]
+        let ulen : uint = hdr[4].to(uint) | (hdr[5].to(uint) << 8) | (hdr[6].to(uint) << 16)
+        let body = ByteBuffer.new(clen)
+        if !mock_read_n(peer, body, clen) : return "cbody_err"
+        if ulen == 0 : return "not_compressed"
+        let raw_q = compress.decompress(body.view(), compress.Format.zstd, ulen) ! return "dec_err"
+        if raw_q.length != ulen || !raw_q.contains("ZSTD_TEST") : return "bad_q"
+
+        // Build inner response: 1 col + col_def + 1 large row + OK-EOF, then send zstd-compressed!
+        let inner = ByteBuffer.new()
+        // col count = 1 (seq 1)
+        inner.write_little_endian(1, 3) inner.write_byte(1) inner.write_byte(1)
+        // col def (seq 2)
+        let cd = mock_col_def("msg", 253)
+        inner.write_little_endian(cd.length, 3) inner.write_byte(2) inner.write(cd)
+        // row (seq 3): 200 'Q' chars
+        let row = ByteBuffer.new()
+        row.write_byte(200)
+        row.fill('Q', 200)
+        inner.write_little_endian(row.length, 3) inner.write_byte(3) inner.write(row)
+        // OK-EOF (seq 4)
+        inner.write_little_endian(7, 3) inner.write_byte(4)
+        inner.write_byte(0xFE) inner.write_byte(0) inner.write_byte(0) inner.write_u16_le(2) inner.write_u16_le(0)
+
+        let compressed = compress.compress(inner.view(), compress.Format.zstd, 3)
+        let frame = ByteBuffer.new(7 + compressed.length)
+        frame.write_little_endian(compressed.length, 3)
+        frame.write_byte(((cseq.to(uint) + 1) & 0xFF).to(u8))
+        frame.write_little_endian(inner.length, 3)
+        frame.write(compressed)
+        io.write_all(peer, frame) ! return "send_err"
+        return "ok"
+    }()
+
+    let con = mysql.connect_options(mysql.ConnectOptions {
+        host: sock_path
+        user: "u"
+        password: ""
+        ssl: mysql.SslOptions { mode: mysql.SslMode.disable }
+        compression: mysql.CompressionMode.zstd
+        zstd_level: 4
+        connect_attrs: .{ "custom_k" => "custom_v" }
+    }) ! { println(E.message) assert(false) return }
+    defer con.close()
+
+    assert(con.compression_enabled())
+    assert(con.compression_mode == mysql.CompressionMode.zstd)
+    let q = "SELECT /* " + "ZSTD_TEST_".repeat(30) + " */ 1"
+    let val = con.query_scalar(q) ! { println(E.message) assert(false) return }
+    assert(isset(val) && val.to_string().length == 200)
+    assert((await t_srv) == "ok")
+}
+#end

@@ -1,6 +1,19 @@
 
 use valk.net
 
+extern fn SSL_get0_param(ssl: ptr) ptr;
+extern fn SSL_set1_host(ssl: ptr, host: ?cstring) i32;
+extern fn X509_VERIFY_PARAM_set1_ip(param: ptr, ip: ?ptr, iplen: uint) i32;
+
+fn clear_ssl_host_verification(ssl: net.Ssl) {
+    @unsafe {
+        let raw = ssl.ssl.@cast(ptr)
+        SSL_set1_host(raw, null)
+        let param = SSL_get0_param(raw)
+        X509_VERIFY_PARAM_set1_ip(param, null, 0)
+    }
+}
+
 extend Connection {
 
     fn enable_ssl() !Error {
@@ -23,8 +36,8 @@ extend Connection {
 
         let options = this.ssl
         let ssl = net.Ssl.new()
-        // The host name is checked along with the chain: ssl_connect names the host connected to
-        ssl.set_verify(options.mode == SslMode.verify_full)
+        let verify = options.mode == SslMode.verify_full || options.mode == SslMode.verify_ca
+        ssl.set_verify(verify)
         let ca_file = options.ca_file
         if isset(ca_file) : ssl.set_ca_cert(ca_file) ! throw .connect("Cannot read the CA file '" + ca_file + "'")
         let certificate = options.certificate_file
@@ -33,6 +46,18 @@ extend Connection {
             ssl.set_certificate(certificate, key, options.key_password) ! {
                 throw .connect("Cannot use the client certificate '" + certificate + "' with the key '" + key + "'")
             }
+        }
+        let sni_host = options.server_name
+        if options.mode == SslMode.verify_full {
+            if isset(sni_host) && sni_host.bytes > 0 {
+                ssl.set_host(sni_host) ! throw .connect("Invalid SSL server_name '" + sni_host + "'")
+            }
+        } else if options.mode == SslMode.verify_ca {
+            let target = (isset(sni_host) && sni_host.bytes > 0) ? sni_host : this.host
+            if target.bytes > 0 {
+                ssl.set_host(target) _
+            }
+            clear_ssl_host_verification(ssl)
         }
         this.con.ssl_connect(ssl, this.connect_timeout_ms) ! {
             throw .connect("Failed to establish SSL connection: " + ssl.get_error_message())

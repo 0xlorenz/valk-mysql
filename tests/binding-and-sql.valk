@@ -63,7 +63,7 @@ test "SQL placeholder parser handles quotes, comments, ANSI_QUOTES, and empty ar
 test "Prepared statement cache aliasing fix and LRU cap" {
     let con = mysql.connect_options(mysql.ConnectOptions {
         host: "127.0.0.1"
-        port: 3306
+        port: test_port()
         user: "test"
         password: "root"
         max_cached_statements: 2

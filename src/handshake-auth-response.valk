@@ -4,9 +4,17 @@ use valk.crypto
 extend Connection {
 
     // Writes the auth response bytes for the current auth plugin into `to`.
-    fn write_auth_response(to: ByteBuffer) {
+    fn write_auth_response(to: ByteBuffer) !Error {
         let method = this.auth_plugin
-        // Empty password always sends a 0-byte auth response
+        if method == "mysql_clear_password" {
+            if !this.ssl_active && !this.is_unix && !this.opt_allow_cleartext_passwords {
+                throw .handshake("Server requested mysql_clear_password over an unencrypted connection (use TLS or enable allow_cleartext_passwords)")
+            }
+            if this.password.length > 0 : to.write(this.password)
+            to.write_byte(0)
+            return
+        }
+        // Empty password always sends a 0-byte auth response for scramble plugins
         if this.password.length == 0 : return
 
         if method == "mysql_native_password" {

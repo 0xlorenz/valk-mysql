@@ -1,13 +1,16 @@
 
 use mysql
+use valk.core
+
+fn test_port() u32 {
+    let raw = core.getenv("MYSQL_PORT") ! return 3306
+    let p = raw.to_uint() ! return 3306
+    return p > 0 && p <= 65535 ? p.to(u32) : 3306
+}
 
 fn connect() mysql.Connection !mysql.Error {
-
-    let con = mysql.connect("127.0.0.1", "test", "root", null, 3306) !>
+    let con = mysql.connect("127.0.0.1", "test", "root", null, test_port()) !>
     con.query("CREATE DATABASE IF NOT EXISTS `valk_mysql_tests` /*!40100 COLLATE 'utf8mb4_unicode_ci' */;") !>
     con.query("USE valk_mysql_tests;") !>
-
-    // let con = mysql.connect("127.0.0.1", "test", "root", "valk", 3306) !>
-    // con.debug = true
     return con
 }

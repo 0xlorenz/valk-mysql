@@ -32,7 +32,7 @@ extend Connection {
             while k < auth_buf.length : auth_buf[k++] = 0
             auth_buf.clear()
         }
-        this.write_auth_response(auth_buf)
+        this.write_auth_response(auth_buf) !>
         if (ccaps & CAP.CLIENT_PLUGIN_AUTH_LENENC_CLIENT_DATA) > 0 {
             write_lenenc_int(s, auth_buf.length)
             if auth_buf.length > 0 : s.write(auth_buf)
@@ -56,10 +56,12 @@ extend Connection {
             s.write_byte(0)
         }
         if (ccaps & CAP.CLIENT_CONNECT_ATTRS) > 0 {
-            s.write_byte(0)
+            this.write_connect_attrs(s)
         }
         if (ccaps & CAP.CLIENT_ZSTD_COMPRESSION_ALGORITHM) > 0 {
-            s.write_byte(0)
+            let lvl = this.opt_zstd_level
+            if lvl == 0 : lvl = DEFAULT_ZSTD_LEVEL
+            s.write_byte(lvl)
         }
 
         // Send
@@ -69,4 +71,29 @@ extend Connection {
         this.recv() !>
         this.check_error() !>
     }
+
+    fn write_connect_attrs(to: ByteBuffer) {
+        let tmp = ByteBuffer.new(128)
+        let extra = this.opt_connect_attrs
+        let has_name = isset(extra) && extra.has("_client_name")
+        let has_ver = isset(extra) && extra.has("_client_version")
+        let has_os = isset(extra) && extra.has("_os")
+        if !has_name : write_lenenc_pair(tmp, "_client_name", "valk-mysql")
+        if !has_ver : write_lenenc_pair(tmp, "_client_version", "0.10.3")
+        if !has_os : write_lenenc_pair(tmp, "_os", OS)
+        if isset(extra) {
+            each extra as val, key {
+                write_lenenc_pair(tmp, key, val)
+            }
+        }
+        write_lenenc_int(to, tmp.length)
+        if tmp.length > 0 : to.write(tmp)
+    }
+}
+
+fn write_lenenc_pair(buf: ByteBuffer, k: String, v: String) {
+    write_lenenc_int(buf, k.length)
+    buf.write(k)
+    write_lenenc_int(buf, v.length)
+    buf.write(v)
 }

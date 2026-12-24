@@ -25,18 +25,50 @@ use valk.io
     con: Connection
     id: uint
     pcount: uint
+    ccount: uint (0)
+    col_names: Array[String] (.{})
     // Per `?`, the name its value is taken from (empty when created via `prepare_positional`)
     names: Array[String]
     // Reusable typed parameter slots for zero-alloc `bind_*` + `query_bound` / `run_bound`
     bound_values: Array[Value]
     // Tracks which parameter indices received chunks via `COM_STMT_SEND_LONG_DATA`
     long_data_sent: Array[bool]
+    /// Server-side cursor batch size (`0` streams all rows eagerly; `> 0` opens
+    /// `CURSOR_TYPE_READ_ONLY` and fetches this many rows per `COM_STMT_FETCH` round-trip).
+    + fetch_size: uint (0)
     /// Whether this statement has been closed.
     ~ closed: bool (false)
 
     /// Number of parameter placeholders (`?` or `:name`) expected by this statement.
     + get param_count: uint {
         return this.pcount
+    }
+
+    /// Number of result columns reported by the server when this statement was prepared.
+    + get column_count: uint {
+        return this.ccount
+    }
+
+    /// Returns a copy of the column names reported when this statement was prepared.
+    + fn column_names() Array[String] {
+        return this.col_names.clone()
+    }
+
+    /// Configures server-side cursor fetching (`rows == 0` disables cursor mode).
+    + fn set_fetch_size(rows: uint) {
+        this.fetch_size = rows
+    }
+
+    /// Resets the statement on the server (`COM_STMT_RESET`), clearing any buffered
+    /// `COM_STMT_SEND_LONG_DATA` payloads and closing any open cursor, and resets local bind slots.
+    + fn reset() !Error {
+        if this.closed || this.con.closed : throw .error("The statement is closed", 0, "")
+        let con = this.con
+        if con.in_progress : con.stop_query()
+        con.query_serial++
+        con.row_serial++
+        con.send_stmt_reset(this.id) !>
+        this.reset_binds()
     }
 
     /// Resets all reusable bind slots to `NULL` and clears any pending long-data flags.
@@ -128,7 +160,7 @@ use valk.io
 
         let s = con.sender
         s.clear()
-        con.seqid = 0
+        con.reset_seq()
         s.write_byte(COM_STMT_SEND_LONG_DATA)
         s.write_u32_le(this.id.to(u32))
         s.write_u16_le(param_index.to(u16))
@@ -207,6 +239,53 @@ use valk.io
         return con.affected_rows
     }
 
+    /// Executes the prepared statement once for each positional argument row in `rows` and
+    /// returns the total `affected_rows` across all executions.
+    + fn run_batch(rows: local &[Array[Value]]) uint !Error {
+        if this.closed || this.con.closed : throw .error("The statement is closed", 0, "")
+        let total : uint = 0
+        let i : uint = 0
+        while i < rows.length {
+            let row = rows.get(i++) ! continue
+            total += this.run_args(row.view()) !>
+        }
+        return total
+    }
+
+    /// Executes the prepared statement once for each named parameter map in `rows` and
+    /// returns the total `affected_rows` across all executions.
+    + fn run_batch_named(rows: local &[Map[?Value]]) uint !Error {
+        if this.closed || this.con.closed : throw .error("The statement is closed", 0, "")
+        let total : uint = 0
+        let i : uint = 0
+        while i < rows.length {
+            let row = rows.get(i++) ! continue
+            total += this.run(row) !>
+        }
+        return total
+    }
+
+    /// Runs the statement with named `values` and streams each row as a zero-copy `RowView`
+    /// to `handler`, returning the number of rows visited.
+    + fn each_row(values: ?Map[?Value], handler: local fn(RowView)(bool !Error)) uint !Error {
+        this.query(values) !>
+        return this.con.stream_row_views(handler) !>
+    }
+
+    /// Runs the statement with positional `args` and streams each row as a zero-copy `RowView`
+    /// to `handler`, returning the number of rows visited.
+    + fn each_row_args(args: local &[Value], handler: local fn(RowView)(bool !Error)) uint !Error {
+        this.query_args(args) !>
+        return this.con.stream_row_views(handler) !>
+    }
+
+    /// Runs the statement with its reusable bind slots and streams each row as a zero-copy
+    /// `RowView` to `handler`, returning the number of rows visited.
+    + fn each_row_bound(handler: local fn(RowView)(bool !Error)) uint !Error {
+        this.query_bound() !>
+        return this.con.stream_row_views(handler) !>
+    }
+
     fn clear_long_data_flags() {
         let i : uint = 0
         while i < this.long_data_sent.length {
@@ -227,7 +306,7 @@ use valk.io
     }
 }
 
-fn new_statement(sql: String, con: Connection, id: uint, param_count: uint, names: Array[String]) Statement {
+fn new_statement(sql: String, con: Connection, id: uint, param_count: uint, col_count: uint, col_names: Array[String], names: Array[String]) Statement {
     let slots = Array[Value].new(param_count)
     let long_flags = Array[bool].new(param_count)
     let i : uint = 0
@@ -240,6 +319,8 @@ fn new_statement(sql: String, con: Connection, id: uint, param_count: uint, name
         con: con
         id: id
         pcount: param_count
+        ccount: col_count
+        col_names: col_names
         names: names
         bound_values: slots
         long_data_sent: long_flags
@@ -268,7 +349,7 @@ extend Connection {
         let text = name_placeholders(sql, names)
         if this.debug : println("Prepare: " + text)
         this.prepare_on_server(text) !>
-        let statement = new_statement(sql, this, this.statement_id, this.param_count, names)
+        let statement = new_statement(sql, this, this.statement_id, this.param_count, this.column_count, this.col_names.clone(), names)
         if statement.pcount != names.length {
             statement.close()
             throw .error("A prepared statement takes its values by name: use :name instead of ? (or use prepare_positional)", 0, "")
@@ -287,7 +368,7 @@ extend Connection {
         this.row_serial++
         if this.debug : println("Prepare positional: " + sql)
         this.prepare_on_server(sql) !>
-        return new_statement(sql, this, this.statement_id, this.param_count, Array[String]{})
+        return new_statement(sql, this, this.statement_id, this.param_count, this.column_count, this.col_names.clone(), Array[String]{})
     }
 
     // Binds named `values` to a prepared statement and runs it
@@ -352,8 +433,10 @@ extend Connection {
         this.query_serial++
         this.row_serial++
         this.is_statement = true
+        let use_cursor = statement.fetch_size > 0
+        let cflags = use_cursor ? CURSOR.READ_ONLY : CURSOR.NONE
         if this.debug : println("Run prepared: " + statement.sql)
-        this.send_execute(statement.id, statement.pcount, statement.long_data_sent) ! {
+        this.send_execute(statement.id, statement.pcount, statement.long_data_sent, cflags) ! {
             statement.clear_long_data_flags()
             this.in_progress = false
             this.is_statement = false
@@ -363,10 +446,14 @@ extend Connection {
         statement.clear_long_data_flags()
         this.fetching = true
         this.more_results = false
-        this.check_result_set() ! {
+        this.check_result_set(use_cursor ? statement.id : 0, statement.fetch_size) ! {
             this.in_progress = false
             this.fetching = false
             this.more_results = false
+            this.cursor_active = false
+            this.cursor_batch_open = false
+            this.cursor_stmt_id = 0
+            this.cursor_fetch_size = 0
             this.is_statement = false
             throw E
         }

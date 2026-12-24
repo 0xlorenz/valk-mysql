@@ -270,7 +270,7 @@ test "ConnectOptions, parse_url, connect_url, multi_statements opt-out, and foun
     assert(bad_scheme)
 
     // connect_url against local server with multi_statements=false and found_rows=true
-    let con = mysql.connect_url("mysql://test:root@127.0.0.1:3306/?ssl-mode=disable&multi_statements=false&found_rows=true&read_timeout_ms=15000") ! {
+    let con = mysql.connect_url("mysql://test:root@127.0.0.1:%{test_port()}/?ssl-mode=disable&multi_statements=false&found_rows=true&read_timeout_ms=15000") ! {
         println(E.message)
         assert(false)
         return

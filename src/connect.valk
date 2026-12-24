@@ -47,7 +47,7 @@ value COMPACT_MIN_OFFSET (16384)
 /// Connects and logs in using full `ConnectOptions` (timeouts, charset, TLS, safety limits).
 + fn connect_options(options: ConnectOptions) Connection !Error {
     let unix = options.host.starts_with("/")
-    if unix && (options.ssl.mode == SslMode.require || options.ssl.mode == SslMode.verify_full) {
+    if unix && (options.ssl.mode == SslMode.require || options.ssl.mode == SslMode.verify_ca || options.ssl.mode == SslMode.verify_full) {
         throw .connect("TLS is not supported over a Unix domain socket")
     }
     if !unix && (options.port == 0 || options.port > 65535) {
@@ -85,6 +85,11 @@ fn open_connection(sock: net.TcpConnection, options: ConnectOptions, is_unix: bo
         connect_timeout_ms: options.connect_timeout_ms
         opt_multi_statements: options.multi_statements
         opt_found_rows: options.found_rows
+        opt_compression: options.compression
+        opt_zstd_level: options.zstd_level
+        opt_allow_cleartext_passwords: options.allow_cleartext_passwords
+        opt_allow_local_infile: options.allow_local_infile
+        opt_connect_attrs: options.connect_attrs
         max_packet_size: max_pkt
         max_cached_statements: options.max_cached_statements
         reader: ByteReader.new("")
@@ -95,6 +100,20 @@ fn open_connection(sock: net.TcpConnection, options: ConnectOptions, is_unix: bo
     }
     con.handshake_done = true
     con.password = "" // clear from memory
+
+    if options.max_execution_time_ms > 0 {
+        con.set_max_execution_time(options.max_execution_time_ms) ! {
+            con.close()
+            throw E
+        }
+    }
+    let vars = options.session_vars
+    if isset(vars) && vars.length > 0 {
+        con.set_session_vars(vars) ! {
+            con.close()
+            throw E
+        }
+    }
 
     return con
 }
@@ -113,6 +132,11 @@ fn open_connection(sock: net.TcpConnection, options: ConnectOptions, is_unix: bo
     connect_timeout_ms: uint (DEFAULT_CONNECT_TIMEOUT_MS)
     opt_multi_statements: bool (true)
     opt_found_rows: bool (false)
+    opt_compression: CompressionMode (CompressionMode.none)
+    opt_zstd_level: u8 (DEFAULT_ZSTD_LEVEL)
+    opt_allow_cleartext_passwords: bool (false)
+    opt_allow_local_infile: bool (false)
+    opt_connect_attrs: ?Map[String] (null)
     max_packet_size: uint (DEFAULT_MAX_PACKET_SIZE)
     max_cached_statements: uint (DEFAULT_MAX_CACHED_STATEMENTS)
     // Data in: linear buffer with read cursor to avoid O(N^2) memmoves
@@ -134,6 +158,7 @@ fn open_connection(sock: net.TcpConnection, options: ConnectOptions, is_unix: bo
     caps: uint (0) // Negotiated client capabilities
     status_flags: uint (0)
     warnings: uint (0)
+    last_info: String ("")
     auth_plugin: String ("")
     salt: String ("")
     rsa_public_key: ?String
@@ -152,6 +177,11 @@ fn open_connection(sock: net.TcpConnection, options: ConnectOptions, is_unix: bo
         return this.version_str
     }
 
+    /// Returns whether the connected server identifies itself as MariaDB.
+    + get is_mariadb: bool {
+        return this.version_str.contains("MariaDB")
+    }
+
     /// The server-assigned thread / connection id.
     + get connection_id: uint {
         return this.con_id
@@ -160,6 +190,12 @@ fn open_connection(sock: net.TcpConnection, options: ConnectOptions, is_unix: bo
     /// Warning count reported by the server on the most recent command or resultset.
     + get warning_count: uint {
         return this.warnings
+    }
+
+    /// Optional human-readable status message reported by the server on the most recent OK packet
+    /// (for example `"Records: 3  Duplicates: 0  Warnings: 0"`).
+    + get info: String {
+        return this.last_info
     }
 
     /// Server status flags reported by the server on the most recent packet.
@@ -191,6 +227,11 @@ fn open_connection(sock: net.TcpConnection, options: ConnectOptions, is_unix: bo
         this.handshake_init() !>
         this.check_auth_method() !>
         this.handshake_response() !>
+        this.finish_auth_loop() !>
+        this.activate_compression()
+    }
+
+    fn finish_auth_loop() !Error {
         let count = 0
         while true {
             if count++ > 10 : throw .error("Infinite loop bug during authentication", 0, "")
@@ -222,6 +263,7 @@ fn open_connection(sock: net.TcpConnection, options: ConnectOptions, is_unix: bo
         if plugin != "mysql_native_password"
         && plugin != "caching_sha2_password"
         && plugin != "sha256_password"
+        && plugin != "mysql_clear_password"
         : throw .unsupported("Unsupported authentication method: %{plugin}")
     }
 
@@ -254,6 +296,11 @@ fn open_connection(sock: net.TcpConnection, options: ConnectOptions, is_unix: bo
         }
 
         throw .error(r.read_remaining_string(), code.to(uint), sqlstate)
+    }
+
+    fn reset_seq() {
+        this.seqid = 0
+        this.comp_seqid = 0
     }
 
     fn next_seqid(seq: u8) u8 {
@@ -290,6 +337,10 @@ fn open_connection(sock: net.TcpConnection, options: ConnectOptions, is_unix: bo
                 buf.clear_until(this.read_offset)
                 this.read_offset = 0
                 this.packet_end = 0
+            }
+            if this.comp_active {
+                this.recv_compressed_packet() !>
+                continue
             }
             let want = missing > RECV_CHUNK_SIZE ? missing : RECV_CHUNK_SIZE
             buf.reserve(want)
@@ -384,6 +435,10 @@ fn open_connection(sock: net.TcpConnection, options: ConnectOptions, is_unix: bo
     // Sends `payload` split across 0xFFFFFF-byte MySQL packet frames (with a trailing 0-byte
     // frame if the payload length is an exact non-zero multiple of 0xFFFFFF).
     fn send_payload(payload: local &[u8]) !Error {
+        if this.comp_active {
+            this.send_compressed_payload(payload) !>
+            return
+        }
         let total = payload.length
         let offset : uint = 0
         let first = true
@@ -444,10 +499,23 @@ fn open_connection(sock: net.TcpConnection, options: ConnectOptions, is_unix: bo
             | CAP.CLIENT_MULTI_RESULTS
             | CAP.CLIENT_PS_MULTI_RESULTS
             | CAP.CLIENT_PLUGIN_AUTH
+            | CAP.CLIENT_CONNECT_ATTRS
             | CAP.CLIENT_PLUGIN_AUTH_LENENC_CLIENT_DATA
             | CAP.CLIENT_DEPRECATE_EOF
         if this.opt_multi_statements : desired |= CAP.CLIENT_MULTI_STATEMENTS
         if this.opt_found_rows : desired |= CAP.CLIENT_FOUND_ROWS
+        if this.opt_allow_local_infile : desired |= CAP.CLIENT_LOCAL_FILES
+        if this.opt_compression == CompressionMode.zstd {
+            desired |= CAP.CLIENT_ZSTD_COMPRESSION_ALGORITHM
+        } else if this.opt_compression == CompressionMode.zlib {
+            desired |= CAP.CLIENT_COMPRESS
+        } else if this.opt_compression == CompressionMode.auto {
+            if (this.scaps & CAP.CLIENT_ZSTD_COMPRESSION_ALGORITHM) > 0 {
+                desired |= CAP.CLIENT_ZSTD_COMPRESSION_ALGORITHM
+            } else if (this.scaps & CAP.CLIENT_COMPRESS) > 0 {
+                desired |= CAP.CLIENT_COMPRESS
+            }
+        }
 
         // Mask negotiated flags against server capabilities so proxies/older servers don't get unsupported flags
         let caps : u64 = desired & this.scaps.to(u64)
@@ -471,7 +539,7 @@ fn open_connection(sock: net.TcpConnection, options: ConnectOptions, is_unix: bo
         this.more_results = false
         this.in_progress = false
         if this.handshake_done {
-            this.seqid = 0
+            this.reset_seq()
             this.sender.clear()
             this.sender.write_byte(COM_QUIT)
             this.send() _

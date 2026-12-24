@@ -1,0 +1,130 @@
+use valk.io
+
+/// Escapes `input` for safe inclusion inside a MySQL single- or double-quoted string literal
+/// (escaping NUL, `\n`, `\r`, `\`, `'`, `"`, and `\x1a`).
+///
+/// Prefer parameterized queries (`query`, `prepare`) over manual escaping whenever possible.
++ fn escape_string(input: local &[u8]) String {
+    let out = ByteBuffer.new(input.length + 8)
+    escape_string_buf(input, out)
+    return out.into_string()
+}
+
+/// Writes the MySQL-escaped form of `input` directly into `out` and returns the bytes written.
++ fn escape_string_into(input: local &[u8], out: io.Writer) uint !io.IoError {
+    match out {
+        ByteBuffer as buf => {
+            let before = buf.length
+            escape_string_buf(input, buf)
+            return buf.length - before
+        }
+        default => {
+            let scratch = ByteBuffer.new(input.length + 8)
+            escape_string_buf(input, scratch)
+            io.write_all(out, scratch.view()) !>
+            return scratch.length
+        }
+    }
+}
+
+/// Escapes `input` and wraps it in MySQL single quotes (`'...'`).
++ fn quote_string(input: local &[u8]) String {
+    let out = ByteBuffer.new(input.length + 10)
+    out.write_byte('\'')
+    escape_string_buf(input, out)
+    out.write_byte('\'')
+    return out.into_string()
+}
+
+/// Writes `input` escaped and wrapped in single quotes directly into `out` and returns the bytes written.
++ fn quote_string_into(input: local &[u8], out: io.Writer) uint !io.IoError {
+    match out {
+        ByteBuffer as buf => {
+            let before = buf.length
+            buf.write_byte('\'')
+            escape_string_buf(input, buf)
+            buf.write_byte('\'')
+            return buf.length - before
+        }
+        default => {
+            let scratch = ByteBuffer.new(input.length + 10)
+            scratch.write_byte('\'')
+            escape_string_buf(input, scratch)
+            scratch.write_byte('\'')
+            io.write_all(out, scratch.view()) !>
+            return scratch.length
+        }
+    }
+}
+
+/// Quotes a MySQL table, database, or column identifier with backticks (`` `name` ``),
+/// doubling internal backticks and splitting dotted names (`db.table` -> `` `db`.`table` ``).
++ fn quote_identifier(name: local &[u8]) String {
+    let out = ByteBuffer.new(name.length + 4)
+    quote_identifier_buf(name, out)
+    return out.into_string()
+}
+
+/// Writes a backtick-quoted MySQL identifier directly into `out` and returns the bytes written.
++ fn quote_identifier_into(name: local &[u8], out: io.Writer) uint !io.IoError {
+    match out {
+        ByteBuffer as buf => {
+            let before = buf.length
+            quote_identifier_buf(name, buf)
+            return buf.length - before
+        }
+        default => {
+            let scratch = ByteBuffer.new(name.length + 4)
+            quote_identifier_buf(name, scratch)
+            io.write_all(out, scratch.view()) !>
+            return scratch.length
+        }
+    }
+}
+
+fn escape_string_buf(input: local &[u8], out: ByteBuffer) {
+    let len = input.length
+    let i : uint = 0
+    let start : uint = 0
+    while i < len {
+        let ch = input[i]
+        let rep : u8 = 0
+        if ch == 0 : rep = '0'
+        else if ch == '\n' : rep = 'n'
+        else if ch == '\r' : rep = 'r'
+        else if ch == '\\' : rep = '\\'
+        else if ch == '\'' : rep = '\''
+        else if ch == '"' : rep = '"'
+        else if ch == 0x1A : rep = 'Z'
+        if rep != 0 {
+            if i > start : out.write(input.view(start, i - start))
+            out.write_byte('\\')
+            out.write_byte(rep)
+            start = i + 1
+        }
+        i++
+    }
+    if start < len : out.write(input.view(start, len - start))
+}
+
+fn quote_identifier_buf(name: local &[u8], out: ByteBuffer) {
+    out.write_byte('`')
+    let len = name.length
+    let i : uint = 0
+    let start : uint = 0
+    while i < len {
+        let ch = name[i]
+        if ch == '.' {
+            if i > start : out.write(name.view(start, i - start))
+            out.write("`.`")
+            start = i + 1
+        } else if ch == '`' {
+            if i > start : out.write(name.view(start, i - start))
+            out.write("``")
+            start = i + 1
+        }
+        i++
+    }
+    if start < len : out.write(name.view(start, len - start))
+    out.write_byte('`')
+}

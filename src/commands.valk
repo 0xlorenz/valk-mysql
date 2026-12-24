@@ -1,4 +1,24 @@
 
+/// Transaction isolation level for `Connection.begin_with` and `Connection.with_transaction`.
++ enum IsolationLevel {
+    /// Leave the server's configured session isolation level unchanged.
+    default
+    read_uncommitted
+    read_committed
+    repeatable_read
+    serializable
+}
+
+/// Options for opening a transaction via `Connection.begin_with` or `Connection.with_transaction`.
++ struct TxOptions {
+    /// Isolation level for this transaction (`default` keeps the session default).
+    + isolation: IsolationLevel (IsolationLevel.default)
+    /// Opens a read-only transaction (`START TRANSACTION READ ONLY`).
+    + read_only: bool (false)
+    /// Requests a consistent snapshot immediately (`WITH CONSISTENT SNAPSHOT`).
+    + consistent_snapshot: bool (false)
+}
+
 extend Connection {
 
     /// Checks whether the server is alive using the lightweight `COM_PING` protocol command.
@@ -13,7 +33,7 @@ extend Connection {
         let s = this.sender
         s.clear()
         s.write_byte(COM_PING)
-        this.seqid = 0
+        this.reset_seq()
         this.send() ! return false
         this.recv() ! return false
         this.check_error() ! return false
@@ -35,7 +55,7 @@ extend Connection {
         s.clear()
         s.write_byte(COM_INIT_DB)
         s.write(db)
-        this.seqid = 0
+        this.reset_seq()
         this.send() !>
         this.recv() !>
         this.check_error() !>
@@ -58,7 +78,7 @@ extend Connection {
         let s = this.sender
         s.clear()
         s.write_byte(COM_RESET_CONNECTION)
-        this.seqid = 0
+        this.reset_seq()
         this.send() !>
         this.recv() !>
         this.check_error() !>
@@ -74,9 +94,143 @@ extend Connection {
         this.final_binds.clear()
     }
 
+    /// Re-authenticates on the existing connection as `user` using `COM_CHANGE_USER` (`0x11`),
+    /// resetting session state, active transactions, and server-side prepared statements.
+    + fn change_user(user: String, password: String, db: ?String (null), charset: ?u8 (null)) !Error {
+        if this.closed : throw .error("The connection is closed", 0, "")
+        if this.in_progress : this.stop_query()
+        this.query_serial++
+        this.row_serial++
+
+        let target_charset = charset ?? this.charset
+        this.password = password
+        defer { this.password = "" }
+
+        let s = this.sender
+        s.clear()
+        this.reset_seq()
+        s.write_byte(COM_CHANGE_USER)
+        // username (NUL-terminated)
+        s.write(user)
+        s.write_byte(0)
+        // Send empty auth response so server issues a fresh scramble via AuthSwitchRequest (or OK if passwordless)
+        if (this.caps & CAP.CLIENT_SECURE_CONNECTION) > 0 {
+            s.write_byte(0)
+        } else {
+            s.write_byte(0)
+        }
+        // database (NUL-terminated)
+        if isset(db) : s.write(db)
+        s.write_byte(0)
+        // character set (2 bytes LE)
+        s.write_u16_le(target_charset.to(u16))
+        // auth plugin name
+        if (this.caps & CAP.CLIENT_PLUGIN_AUTH) > 0 {
+            let plugin = this.auth_plugin.length > 0 ? this.auth_plugin : "mysql_native_password"
+            s.write(plugin)
+            s.write_byte(0)
+        }
+        // connection attributes
+        if (this.caps & CAP.CLIENT_CONNECT_ATTRS) > 0 {
+            this.write_connect_attrs(s)
+        }
+
+        this.send() !>
+        this.recv() !>
+        this.check_error() !>
+        this.finish_auth_loop() !>
+
+        this.username = user
+        this.db = db
+        this.charset = target_charset
+        this.statements.clear()
+        this.ephemeral_stmt_id = 0
+        this.clear_binds()
+        this.final_binds.clear()
+    }
+
+    /// Sets one or more MySQL session system variables (`SET SESSION name = value, ...`).
+    ///
+    /// Variable names must contain only ASCII letters, digits, and underscores.
+    + fn set_session_vars(vars: Map[?Value]) !Error {
+        if this.closed : throw .error("The connection is closed", 0, "")
+        if vars.length == 0 : return
+        let buf = ByteBuffer.new(64)
+        buf.write("SET SESSION ")
+        let first = true
+        each vars as val, name {
+            if !is_valid_sysvar_name(name) {
+                throw .error("Invalid MySQL session variable name: '" + name + "'", 0, "")
+            }
+            if !first : buf.write(", ")
+            first = false
+            buf.write(name)
+            buf.write(" = ")
+            if !isset(val) || val.is_null() {
+                buf.write("DEFAULT")
+            } else if val.is_int() {
+                buf.write_int_ascii(val.int_value)
+            } else if val.is_uint() {
+                buf.write(val.uint_value.to_base(10))
+            } else if val.is_float() {
+                buf.write(val.float_value.to_string())
+            } else {
+                buf.write_byte('\'')
+                escape_string_buf(val.to_bytes(), buf)
+                buf.write_byte('\'')
+            }
+        }
+        let _ = this.exec(buf.into_string()) !>
+    }
+
+    /// Sets the server-side query execution timeout in milliseconds (`SET SESSION max_execution_time`
+    /// on MySQL, `SET SESSION max_statement_time` in seconds on MariaDB). Pass `0` to disable.
+    + fn set_max_execution_time(timeout_ms: uint) !Error {
+        if this.is_mariadb {
+            if timeout_ms == 0 {
+                let _ = this.exec("SET SESSION max_statement_time = 0") !>
+            } else {
+                let secs = timeout_ms / 1000
+                let ms = timeout_ms % 1000
+                let ms_str = ms.to(String).pad_left(3, '0')
+                let _ = this.exec("SET SESSION max_statement_time = %{secs}.%{ms_str}") !>
+            }
+            return
+        }
+        let _ = this.exec("SET SESSION max_execution_time = %{timeout_ms}") !>
+    }
+
+    /// Cancels the currently running query on another connection (`KILL QUERY <id>`).
+    + fn kill_query(target_connection_id: uint) !Error {
+        let _ = this.exec("KILL QUERY %{target_connection_id}") !>
+    }
+
+    /// Terminates another connection on the server (`KILL CONNECTION <id>`).
+    + fn kill_connection(target_connection_id: uint) !Error {
+        let _ = this.exec("KILL CONNECTION %{target_connection_id}") !>
+    }
+
     /// Starts a transaction (`START TRANSACTION`).
     + fn begin() !Error {
         let _ = this.exec("START TRANSACTION") !>
+    }
+
+    /// Starts a transaction with the isolation level and access mode in `options`.
+    + fn begin_with(options: TxOptions) !Error {
+        if options.isolation != IsolationLevel.default {
+            let lvl = isolation_level_sql(options.isolation)
+            let _ = this.exec("SET TRANSACTION ISOLATION LEVEL " + lvl) !>
+        }
+        let sql = "START TRANSACTION"
+        let has_opt = false
+        if options.consistent_snapshot {
+            sql += " WITH CONSISTENT SNAPSHOT"
+            has_opt = true
+        }
+        if options.read_only {
+            sql += has_opt ? ", READ ONLY" : " READ ONLY"
+        }
+        let _ = this.exec(sql) !>
     }
 
     /// Commits the current transaction (`COMMIT`).
@@ -89,6 +243,24 @@ extend Connection {
         let _ = this.exec("ROLLBACK") !>
     }
 
+    /// Creates a savepoint inside the current transaction (`SAVEPOINT`).
+    + fn savepoint(name: String) !Error {
+        if name.length == 0 : throw .error("Savepoint name cannot be empty", 0, "")
+        let _ = this.exec("SAVEPOINT " + quote_identifier(name)) !>
+    }
+
+    /// Rolls back the current transaction to savepoint `name` (`ROLLBACK TO SAVEPOINT`).
+    + fn rollback_to(name: String) !Error {
+        if name.length == 0 : throw .error("Savepoint name cannot be empty", 0, "")
+        let _ = this.exec("ROLLBACK TO SAVEPOINT " + quote_identifier(name)) !>
+    }
+
+    /// Releases savepoint `name` (`RELEASE SAVEPOINT`).
+    + fn release_savepoint(name: String) !Error {
+        if name.length == 0 : throw .error("Savepoint name cannot be empty", 0, "")
+        let _ = this.exec("RELEASE SAVEPOINT " + quote_identifier(name)) !>
+    }
+
     /// Runs `body` inside a transaction, committing if it returns normally or rolling back
     /// and rethrowing if `body` throws an `Error`.
     + fn transaction(body: fn(Connection)(!Error)) !Error {
@@ -99,4 +271,44 @@ extend Connection {
         }
         this.commit() !>
     }
+
+    /// Runs `body` inside a transaction configured by `options` using a non-allocating `local fn`
+    /// callback, committing on normal return or rolling back and rethrowing on error.
+    + fn with_transaction(body: local fn(Connection)(!Error), options: TxOptions (TxOptions {})) !Error {
+        this.begin_with(options) !>
+        body(this) ! {
+            this.rollback() _
+            throw E
+        }
+        this.commit() !>
+    }
+
+    /// Runs `body` inside a named savepoint, releasing it on normal return or rolling back to it
+    /// and rethrowing if `body` throws an `Error`.
+    + fn with_savepoint(name: String, body: local fn(Connection)(!Error)) !Error {
+        this.savepoint(name) !>
+        body(this) ! {
+            this.rollback_to(name) _
+            throw E
+        }
+        this.release_savepoint(name) !>
+    }
+}
+
+fn isolation_level_sql(level: IsolationLevel) String {
+    if level == IsolationLevel.read_uncommitted : return "READ UNCOMMITTED"
+    if level == IsolationLevel.read_committed : return "READ COMMITTED"
+    if level == IsolationLevel.repeatable_read : return "REPEATABLE READ"
+    if level == IsolationLevel.serializable : return "SERIALIZABLE"
+    return "REPEATABLE READ"
+}
+
+fn is_valid_sysvar_name(name: String) bool {
+    if name.length == 0 : return false
+    let i : uint = 0
+    while i < name.length {
+        let ch = name[i++]
+        if !(ch.is_alpha_numeric() || ch == '_') : return false
+    }
+    return true
 }

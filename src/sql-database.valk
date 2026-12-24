@@ -71,22 +71,41 @@ class SqlDriver is sql.Driver {
     }
 }
 
-// The rows of one query, populated directly from the zero-copy RowView scanner
-class SqlRows is sql.Rows {
+/// Extracts `sql.ColumnarRows` from a MySQL-backed `sql.Rows` for zero-map scanning via
+/// `sql.RowScanner[T].scan_columnar_all` / `each_columnar_row`, or returns null for other drivers.
++ fn columnar_rows(rows: sql.Rows) ?sql.ColumnarRows {
+    return match rows : ?sql.ColumnarRows {
+        SqlRows as r => r
+        default => null
+    }
+}
+
+/// The rows of one query (implements both `sql.Rows` and `sql.ColumnarRows`), populated directly
+/// from the zero-copy `RowView` scanner.
++ class SqlRows is sql.Rows, sql.ColumnarRows {
     con: Connection
     // The statement these rows belong to. A connection runs one statement at a time, so a
     // second one leaves these rows with nothing to read, which is worth saying out loud.
     serial: uint (0)
 
-    + fn next(row: Map[sql.Value]) bool !sql.Error {
-        let con = this.con
-        if con.query_serial != this.serial {
+    fn check_serial() !sql.Error {
+        if this.con.query_serial != this.serial {
             throw .error(
                 "These rows were dropped because another statement ran on the same connection. Read them to the end first, or walk the query with chunk_by_id, which leaves the connection free between pages.",
                 "",
                 ""
             )
         }
+    }
+
+    + fn column_names() Array[String] {
+        if this.con.query_serial != this.serial : return Array[String]{}
+        return this.con.column_names()
+    }
+
+    + fn next(row: Map[sql.Value]) bool !sql.Error {
+        this.check_serial() !>
+        let con = this.con
         let view = con.fetch_row_view() ! throw to_sql_error(E, "")
         if !isset(view) : return false
         row.clear()
@@ -96,42 +115,25 @@ class SqlRows is sql.Rows {
         let i : uint = 0
         while i < count {
             let name = names.get(i) ! ""
-            let is_null = view.is_null(i) ! throw to_sql_error(E, "")
-            if is_null {
-                row.set(name, sql.Value.null())
-                i++
-                continue
-            }
             let full_type = types.get(i) ! 0
-            let unsigned = (full_type & UNSIGNED_TYPE) > 0
-            let binary = (full_type & BINARY_TYPE) > 0
-            let type = full_type & 0xFF
+            row.set(name, view_col_to_sql_value(view, i, full_type) !>)
+            i++
+        }
+        return true
+    }
 
-            if type == FIELD_TYPE.NULL.to(uint) {
-                row.set(name, sql.Value.null())
-            } else if type == FIELD_TYPE.LONGLONG.to(uint) && unsigned {
-                let u = view.get_uint(i) ! throw to_sql_error(E, "")
-                if u <= int.$max.to(uint) {
-                    row.set(name, sql.Value.of_int(u.to(int)))
-                } else {
-                    row.set(name, sql.Value.of(u.to_base(10)))
-                }
-            } else if type == FIELD_TYPE.TINY.to(uint) || type == FIELD_TYPE.BOOL.to(uint)
-            || type == FIELD_TYPE.SHORT.to(uint) || type == FIELD_TYPE.YEAR.to(uint)
-            || type == FIELD_TYPE.LONG.to(uint) || type == FIELD_TYPE.INT24.to(uint)
-            || type == FIELD_TYPE.LONGLONG.to(uint) {
-                let v = view.get_int(i) ! throw to_sql_error(E, "")
-                row.set(name, sql.Value.of_int(v))
-            } else if type == FIELD_TYPE.FLOAT.to(uint) || type == FIELD_TYPE.DOUBLE.to(uint) {
-                let v = view.get_float(i) ! throw to_sql_error(E, "")
-                row.set(name, sql.Value.of_float(v))
-            } else if binary {
-                let b = view.get_bytes(i) ! throw to_sql_error(E, "")
-                row.set(name, sql.Value.of_blob_bytes(b))
-            } else {
-                let s = view.get_string(i) ! throw to_sql_error(E, "")
-                row.set(name, sql.Value.of(s))
-            }
+    + fn next_values(out: Array[sql.Value]) bool !sql.Error {
+        this.check_serial() !>
+        let con = this.con
+        let view = con.fetch_row_view() ! throw to_sql_error(E, "")
+        if !isset(view) : return false
+        out.clear()
+        let count = view.column_count
+        let types = con.col_types
+        let i : uint = 0
+        while i < count {
+            let full_type = types.get(i) ! 0
+            out.append(view_col_to_sql_value(view, i, full_type) !>)
             i++
         }
         return true
@@ -141,6 +143,41 @@ class SqlRows is sql.Rows {
         if this.con.query_serial != this.serial : return
         this.con.stop_query()
     }
+}
+
+fn view_col_to_sql_value(view: RowView, col: uint, full_type: uint) sql.Value !sql.Error {
+    let is_null = view.is_null(col) ! throw to_sql_error(E, "")
+    if is_null : return sql.Value.null()
+
+    let unsigned = (full_type & UNSIGNED_TYPE) > 0
+    let binary = (full_type & BINARY_TYPE) > 0
+    let type = full_type & 0xFF
+
+    if type == FIELD_TYPE.NULL.to(uint) {
+        return sql.Value.null()
+    }
+    if type == FIELD_TYPE.LONGLONG.to(uint) && unsigned {
+        let u = view.get_uint(col) ! throw to_sql_error(E, "")
+        if u <= int.$max.to(uint) : return sql.Value.of_int(u.to(int))
+        return sql.Value.of(u.to_base(10))
+    }
+    if type == FIELD_TYPE.TINY.to(uint) || type == FIELD_TYPE.BOOL.to(uint)
+    || type == FIELD_TYPE.SHORT.to(uint) || type == FIELD_TYPE.YEAR.to(uint)
+    || type == FIELD_TYPE.LONG.to(uint) || type == FIELD_TYPE.INT24.to(uint)
+    || type == FIELD_TYPE.LONGLONG.to(uint) {
+        let v = view.get_int(col) ! throw to_sql_error(E, "")
+        return sql.Value.of_int(v)
+    }
+    if type == FIELD_TYPE.FLOAT.to(uint) || type == FIELD_TYPE.DOUBLE.to(uint) {
+        let v = view.get_float(col) ! throw to_sql_error(E, "")
+        return sql.Value.of_float(v)
+    }
+    if binary {
+        let b = view.get_bytes(col) ! throw to_sql_error(E, "")
+        return sql.Value.of_blob_bytes(b)
+    }
+    let s = view.get_string(col) ! throw to_sql_error(E, "")
+    return sql.Value.of(s)
 }
 
 // MySQL has no boolean type: `BOOLEAN` is `TINYINT(1)`, so a bool travels as 1 or 0
@@ -167,8 +204,10 @@ fn to_sql_error(err: Error, statement: String) sql.Error {
 // The server error number says what kind of answer it is; the SQLSTATE groups them
 fn for_state(sqlstate: String, code: uint, message: String, statement: String) sql.Error {
     let driver_code = code > 0 ? code.to(String) : ""
-    // 1205 lock wait timeout, 1213 deadlock
-    if code == 1205 || code == 1213 : return .busy(message, driver_code, statement)
+    // 1205 lock wait timeout, 1213 deadlock, 3572 NOWAIT lock unavailable
+    if code == 1205 || code == 1213 || code == 3572 : return .busy(message, driver_code, statement)
+    // 3024 MySQL MAX_EXECUTION_TIME exceeded, 1969 MariaDB max_statement_time exceeded
+    if code == 3024 || code == 1969 : return .timeout(message, driver_code, statement)
     // 1290 running with --read-only, 1836 read-only mode
     if code == 1290 || code == 1836 : return .readonly(message, driver_code, statement)
     // 2002/2003/2006/2013 are the connection numbers

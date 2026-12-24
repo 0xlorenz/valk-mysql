@@ -41,15 +41,16 @@ while db.fetch_row(row) ! panic("Error: %{E.message}") {
     println("name: " + (row["name"] ?? "/"))
 }
 
-// Fetch all rows, a single row, or a single scalar cell
-db.query("SELECT * FROM users WHERE id > :id", .{ "id" => 10 }) ! panic("Error: %{E.message}")
-let users = db.fetch_all() ! panic("Error: %{E.message}")
+// Fetch all rows, a single row, or a single scalar cell (one-shot helpers)
+let users = db.query_all("SELECT * FROM users WHERE id > :id", .{ "id" => 10 }) ! panic("Error: %{E.message}")
+let first = db.query_one("SELECT * FROM users WHERE id = :id", .{ "id" => 1 }) ! panic("Error: %{E.message}")
+let total = db.query_scalar("SELECT COUNT(*) FROM users") ! panic("Error: %{E.message}")
 
-db.query("SELECT * FROM users WHERE id = :id", .{ "id" => 1 }) ! panic("Error: %{E.message}")
-let first = db.fetch_one() ! panic("Error: %{E.message}")
-
-db.query("SELECT COUNT(*) FROM users") ! panic("Error: %{E.message}")
-let total = db.fetch_scalar() ! panic("Error: %{E.message}")
+// Zero-copy streaming with early exit (`each_row` yields `RowView`; `each_row_map` yields a reused `Map[Value]`)
+db.each_row("SELECT id, name FROM users ORDER BY id", null, fn(row: mysql.RowView) bool !mysql.Error {
+    println("%{row.get_int(0) !>}: %{row.get_string(1) !>}")
+    return true // return false to stop early
+}) ! panic("Error: %{E.message}")
 ```
 
 ### Values & types
@@ -106,7 +107,16 @@ that avoids `Map` hashing and per-column heap allocations:
   `bind_float`, `bind_bool`, `bind_string`, `bind_bytes`, `bind_null`, `reset_binds`) + `query_bound` / `run_bound`.
 - **Streaming large BLOB/TEXT parameters**: `stmt.send_long_data(param_index, reader)` and
   `stmt.send_long_data_chunk(param_index, chunk)` stream data via `COM_STMT_SEND_LONG_DATA` without
-  buffering the entire payload in memory first.
+  buffering the entire payload in memory first. Call `stmt.reset()` (`COM_STMT_RESET`) to clear
+  buffered long data or close an open cursor.
+- **Server-side cursors & batch execution**: `stmt.set_fetch_size(rows)` streams large prepared
+  result sets in fixed-size batches via `CURSOR_TYPE_READ_ONLY` + `COM_STMT_FETCH`.
+  `stmt.run_batch(rows)` / `stmt.run_batch_named(rows)` execute bulk prepared batches.
+- **Wire compression**: `ConnectOptions.compression` supports `CompressionMode.zlib`
+  (`CLIENT_COMPRESS`), `CompressionMode.zstd` (`CLIENT_ZSTD_COMPRESSION_ALGORITHM` on MySQL 8),
+  and `CompressionMode.auto`.
+- **Escaping & identifier quoting**: `mysql.escape_string`, `mysql.quote_string`, and
+  `mysql.quote_identifier` (plus zero-alloc `_into` variants).
 
 ```valk
 let find = db.prepare_positional("SELECT id, name, balance FROM users WHERE org_id = ?") ! panic("%{E.message}")
@@ -127,7 +137,10 @@ while true {
 ## Connection options, timeouts & DSN URLs
 
 Use `connect_options` or `connect_url` (powered by `parse_url`) to configure timeouts, charset,
-TLS, and safety limits (`max_packet_size`, `max_cached_statements`, `multi_statements`, `found_rows`):
+TLS, wire compression (`zlib`/`zstd`/`auto`), connection attributes (`CLIENT_CONNECT_ATTRS`),
+session variables, server-side query timeout (`max_execution_time_ms`), and safety limits
+(`max_packet_size`, `max_cached_statements`, `multi_statements`, `found_rows`,
+`allow_local_infile`, `allow_cleartext_passwords`):
 
 ```valk
 let db = mysql.connect_options(mysql.ConnectOptions {
@@ -140,48 +153,61 @@ let db = mysql.connect_options(mysql.ConnectOptions {
     read_timeout_ms: 30000
     write_timeout_ms: 30000
     charset: mysql.charset_id("utf8mb4") ! panic("%{E.message}")
+    compression: mysql.CompressionMode.auto
     multi_statements: false   // SQLi defense-in-depth when stacked queries aren't needed
     found_rows: true          // report matched rows instead of changed rows
     max_packet_size: 64 * 1024 * 1024
     max_cached_statements: 128
+    max_execution_time_ms: 10000
+    session_vars: .{ "wait_timeout" => 600 }
 }) ! panic("%{E.message}")
 
 // Or via URL:
-let db2 = mysql.connect_url("mysql://app:secret@127.0.0.1:3306/mydb?ssl-mode=require&read_timeout_ms=15000&multi_statements=false") ! panic("%{E.message}")
+let db2 = mysql.connect_url("mysql://app:secret@127.0.0.1:3306/mydb?ssl-mode=verify_ca&compress=auto&read_timeout_ms=15000&multi_statements=false") ! panic("%{E.message}")
 
 // Adjust timeouts on a live connection:
 db.set_timeouts(10000, 10000)
+db.set_max_execution_time(5000) ! panic("%{E.message}")
 ```
 
 ## Transactions, multi-resultsets & protocol commands
 
 ```valk
-// Transactions
-db.transaction(fn(c: mysql.Connection) !mysql.Error {
+// Transactions with isolation levels, access modes, and savepoints
+db.with_transaction(fn(c: mysql.Connection) !mysql.Error {
     c.exec("INSERT INTO accounts (id, balance) VALUES (1, 100)") !>
-    c.exec("UPDATE accounts SET balance = balance - 10 WHERE id = 1") !>
-}) ! panic("%{E.message}")
-// Or manually: db.begin(), db.commit(), db.rollback(), db.in_transaction
+    c.with_savepoint("sp1", fn(sc: mysql.Connection) !mysql.Error {
+        sc.exec("UPDATE accounts SET balance = balance - 10 WHERE id = 1") !>
+    }) !>
+}, mysql.TxOptions { isolation: mysql.IsolationLevel.read_committed }) ! panic("%{E.message}")
+// Or manually: begin / begin_with / commit / rollback / savepoint / rollback_to / release_savepoint
 
-// Explicit multi-resultset boundaries (stacked queries / CALL procedures)
+// Explicit multi-resultset boundaries (stacked queries / stored procedure CALL with OUT params)
 db.query("SELECT 1 AS a; SELECT 2 AS b") ! panic("%{E.message}")
 let first_set = db.fetch_all() ! panic("%{E.message}")
 if db.has_more_results() && (db.next_result() ! panic("%{E.message}")) {
     let second_set = db.fetch_all() ! panic("%{E.message}")
 }
 
+// Opt-in secure LOAD DATA LOCAL INFILE (requires ConnectOptions.allow_local_infile: true)
+db.register_infile_reader("import.csv", ByteReader.new("1,Ada\n2,Grace\n"))
+db.exec("LOAD DATA LOCAL INFILE 'import.csv' INTO TABLE users FIELDS TERMINATED BY ','") ! panic("%{E.message}")
+
 // Connection lifecycle & metadata
 if db.ping() {
-    println("Connected to MySQL %{db.server_version} (id=%{db.connection_id})")
+    println("Connected to %{db.server_version} (id=%{db.connection_id})")
 }
 db.select_db("other_db") ! panic("%{E.message}")
 db.reset_connection() ! panic("%{E.message}") // COM_RESET_CONNECTION for pooling
+db.change_user("other", "pw", "other_db") ! panic("%{E.message}") // COM_CHANGE_USER
+db.kill_query(other_con_id) ! panic("%{E.message}")
 ```
 
 ## Authentication & TLS
 
 Supports `mysql_native_password`, `caching_sha2_password` (fast auth, TLS/Unix plaintext, and
-RSA-OAEP fallback), and `sha256_password` (TLS/Unix plaintext and RSA-OAEP), including empty
+RSA-OAEP fallback), `sha256_password` (TLS/Unix plaintext and RSA-OAEP), and
+`mysql_clear_password` (TLS/Unix or opt-in `allow_cleartext_passwords`), including empty
 passwords and auth-switch flows.
 
 Over TCP, the connection uses TLS whenever the server offers it, without checking the server's
@@ -195,9 +221,10 @@ let db = mysql.connect_with("db.example.com", "user", "password", "app", 3306, m
 }) ! panic("%{E.message}")
 ```
 
-`SslMode.require` refuses a server without TLS, `SslMode.disable` never uses it, and
-`certificate_file` / `private_key_file` send a client certificate to an account that requires
-one. `db.ssl_enabled()` tells whether the connection runs over TLS.
+`SslMode.require` refuses a server without TLS, `SslMode.verify_ca` verifies the CA chain
+without host-name matching, `SslMode.disable` never uses TLS, `server_name` overrides the SNI /
+`verify_full` host name, and `certificate_file` / `private_key_file` send a client certificate
+to an account that requires one. `db.ssl_enabled()` tells whether the connection runs over TLS.
 
 ## Unix domain sockets
 
@@ -239,7 +266,9 @@ db.exec("INSERT INTO users (name, age) VALUES (:name, :age)", .{ "name" => "Ada"
 let rows = db.all("SELECT * FROM users WHERE age > :age", .{ "age" => 18 }) ! panic("%{E.message}")
 ```
 
-The connection's own API stays available next to it.
+The connection's own API stays available next to it. `mysql.SqlRows` also implements
+`sql.ColumnarRows` (accessible via `mysql.columnar_rows(rows)`) for zero-map scanning with
+`sql.RowScanner[T]`.
 
 ## Development
 

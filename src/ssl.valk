@@ -7,17 +7,20 @@
     prefer
     /// Fail when the server does not offer TLS. The certificate is not checked.
     require
+    /// Require TLS and check the server certificate chain against the system CA store (plus
+    /// `ca_file`), without checking the server host name.
+    verify_ca
     /// Require TLS and check the server certificate against the system CA store (plus
     /// `ca_file`) and the host name.
     verify_full
 }
 
-/// TLS settings for `connect_with`.
+/// TLS settings for `connect_with` and `ConnectOptions`.
 + class SslOptions {
     /// How TLS is used.
     + mode: SslMode (SslMode.prefer)
     /// A PEM file with CA certificates to trust besides the system store, for a server
-    /// certificate from a private CA. Only used in `verify_full` mode.
+    /// certificate from a private CA. Used in `verify_ca` and `verify_full` modes.
     + ca_file: ?String (null)
     /// A PEM file with the client certificate, optionally followed by the intermediate
     /// certificates, for an account that requires one (`REQUIRE X509`).
@@ -26,4 +29,6 @@
     + private_key_file: ?String (null)
     /// The password of an encrypted private key.
     + key_password: String ("")
+    /// Optional server host name override for TLS SNI and `verify_full` certificate matching.
+    + server_name: ?String (null)
 }

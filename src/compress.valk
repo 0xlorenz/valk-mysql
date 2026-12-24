@@ -1,0 +1,187 @@
+use valk.compress
+
+// Payloads smaller than this threshold are sent uncompressed inside a compressed-protocol frame.
+value MIN_COMPRESS_LENGTH (50)
+
+extend Connection {
+    comp_active: bool (false)
+    comp_mode: CompressionMode (CompressionMode.none)
+    comp_is_zstd: bool (false)
+    comp_seqid: u8 (0)
+    comp_wire_in: ByteBuffer (.new(0))
+    comp_wire_off: uint (0)
+    comp_out_raw: ByteBuffer (.new(0))
+    comp_out_buf: ByteBuffer (.new(0))
+
+    /// Returns whether wire-protocol compression (`zlib` or `zstd`) is active on this connection.
+    + fn compression_enabled() bool {
+        return this.comp_active
+    }
+
+    /// Returns the active wire-protocol compression mode (`none`, `zlib`, or `zstd`).
+    + get compression_mode: CompressionMode {
+        return this.comp_mode
+    }
+
+    // Enables compressed framing after handshake authentication succeeds.
+    fn activate_compression() {
+        if (this.caps & CAP.CLIENT_ZSTD_COMPRESSION_ALGORITHM) > 0 {
+            this.comp_active = true
+            this.comp_mode = CompressionMode.zstd
+            this.comp_is_zstd = true
+            this.comp_seqid = 0
+        } else if (this.caps & CAP.CLIENT_COMPRESS) > 0 {
+            this.comp_active = true
+            this.comp_mode = CompressionMode.zlib
+            this.comp_is_zstd = false
+            this.comp_seqid = 0
+        }
+    }
+
+    fn ensure_wire_buffered(needed: uint) !Error {
+        let buf = this.comp_wire_in
+        while (buf.length - this.comp_wire_off) < needed {
+            let unread = buf.length - this.comp_wire_off
+            let missing = needed - unread
+            if this.comp_wire_off >= COMPACT_MIN_OFFSET && (buf.size - buf.length) < missing {
+                buf.clear_until(this.comp_wire_off)
+                this.comp_wire_off = 0
+            }
+            let want = missing > RECV_CHUNK_SIZE ? missing : RECV_CHUNK_SIZE
+            buf.reserve(want)
+            let spare = buf.view_spare(want)
+            let count = this.con.read(spare) ! throw .error("Failed to read bytes from socket", 0, "")
+            if count == 0 : throw .error("MySQL server closed the connection", 0, "")
+            buf.skip(count)
+        }
+    }
+
+    // Reads one MySQL compressed packet from the socket and appends its uncompressed bytes to `data_in`.
+    fn recv_compressed_packet() !Error {
+        this.ensure_wire_buffered(7) !>
+        let w = this.comp_wire_in
+        let off = this.comp_wire_off
+
+        let comp_len : uint = w[off].to(uint)
+            | (w[off + 1].to(uint) << 8)
+            | (w[off + 2].to(uint) << 16)
+        let cseq = w[off + 3]
+        let uncomp_len : uint = w[off + 4].to(uint)
+            | (w[off + 5].to(uint) << 8)
+            | (w[off + 6].to(uint) << 16)
+        this.comp_seqid = this.next_seqid(cseq)
+
+        if comp_len > this.max_packet_size || uncomp_len > this.max_packet_size {
+            throw .error("MySQL compressed packet exceeds max_packet_size %{this.max_packet_size}", 0, "")
+        }
+
+        this.ensure_wire_buffered(7 + comp_len) !>
+        off = this.comp_wire_off
+        let payload = w.view(off + 7, comp_len)
+        this.comp_wire_off = off + 7 + comp_len
+
+        let dst = this.data_in
+        let fmt = this.comp_is_zstd ? compress.Format.zstd : compress.Format.zlib
+        if uncomp_len == 0 {
+            if comp_len > 0 : dst.write(payload)
+        } else {
+            let written = compress.decompress_into(payload, fmt, dst, uncomp_len) ! {
+                throw .error("Failed to decompress MySQL packet", 0, "")
+            }
+            if written != uncomp_len {
+                throw .error("MySQL decompressed packet length mismatch (expected %{uncomp_len}, got %{written})", 0, "")
+            }
+        }
+
+        if this.comp_wire_off >= w.length {
+            w.clear()
+            this.comp_wire_off = 0
+        } else if this.comp_wire_off >= COMPACT_MIN_OFFSET && this.comp_wire_off >= w.length / 2 {
+            w.clear_until(this.comp_wire_off)
+            this.comp_wire_off = 0
+        }
+    }
+
+    // Frames `payload` as uncompressed MySQL packet(s), then sends them wrapped in compressed packet(s).
+    fn send_compressed_payload(payload: local &[u8]) !Error {
+        let raw = this.comp_out_raw
+        raw.clear()
+        defer raw.clear()
+
+        let total = payload.length
+        let offset : uint = 0
+        let first = true
+        while first || offset < total {
+            first = false
+            let remaining = total - offset
+            let chunk_len = remaining > MAX_MYSQL_FRAME ? MAX_MYSQL_FRAME : remaining
+            let id = this.seqid
+            this.seqid = this.next_seqid(id)
+
+            raw.write_little_endian(chunk_len, 3)
+            raw.write_byte(id)
+            if chunk_len > 0 : raw.write(payload.view(offset, chunk_len))
+
+            offset += chunk_len
+            if chunk_len == MAX_MYSQL_FRAME && offset == total {
+                let zero_id = this.seqid
+                this.seqid = this.next_seqid(zero_id)
+                raw.write_little_endian(0, 3)
+                raw.write_byte(zero_id)
+            }
+        }
+
+        // Send framed bytes in <= MAX_MYSQL_FRAME compressed packets
+        let raw_len = raw.length
+        let pos : uint = 0
+        let fmt = this.comp_is_zstd ? compress.Format.zstd : compress.Format.zlib
+        let level : uint = this.comp_is_zstd ? this.opt_zstd_level.to(uint) : 6
+        if level == 0 : level = 3
+        if level > 9 : level = 9
+
+        while pos < raw_len {
+            let rem = raw_len - pos
+            let take = rem > MAX_MYSQL_FRAME ? MAX_MYSQL_FRAME : rem
+            let slice = raw.view(pos, take)
+            pos += take
+
+            let cseq = this.comp_seqid
+            this.comp_seqid = this.next_seqid(cseq)
+
+            if take >= MIN_COMPRESS_LENGTH {
+                let cbuf = this.comp_out_buf
+                cbuf.clear()
+                let clen = compress.compress_into(slice, fmt, cbuf, level) ! 0
+                if clen > 0 && clen < take && clen <= MAX_MYSQL_FRAME {
+                    let hdr : [u8 x 7] = {
+                        (clen & 0xFF).to(u8),
+                        ((clen >> 8) & 0xFF).to(u8),
+                        ((clen >> 16) & 0xFF).to(u8),
+                        cseq,
+                        (take & 0xFF).to(u8),
+                        ((take >> 8) & 0xFF).to(u8),
+                        ((take >> 16) & 0xFF).to(u8)
+                    }
+                    let parts : [local &[u8] x 2] = { &hdr, cbuf.view(0, clen) }
+                    this.con.write_many(&parts) ! throw .error("Failed to send compressed bytes to server", 0, "")
+                    cbuf.clear()
+                    continue
+                }
+                cbuf.clear()
+            }
+
+            // Send uncompressed inside compressed-protocol header (uncomp_len == 0)
+            let hdr : [u8 x 7] = {
+                (take & 0xFF).to(u8),
+                ((take >> 8) & 0xFF).to(u8),
+                ((take >> 16) & 0xFF).to(u8),
+                cseq,
+                0,
+                0,
+                0
+            }
+            let parts : [local &[u8] x 2] = { &hdr, slice }
+            this.con.write_many(&parts) ! throw .error("Failed to send compressed bytes to server", 0, "")
+        }
+    }
+}

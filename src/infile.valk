@@ -1,0 +1,111 @@
+use valk.io
+use valk.fs
+
+// Chunk size streamed to the server per LOCAL INFILE data packet.
+value LOCAL_INFILE_CHUNK_SIZE (65536)
+
+extend Connection {
+    infile_readers: ?Map[io.Reader] (null)
+    infile_paths: ?Map[bool] (null)
+    infile_handler: ?fn(String)(io.Reader !Error) (null)
+
+    /// Registers an in-memory or streaming `io.Reader` to satisfy `LOAD DATA LOCAL INFILE`
+    /// requests for `name` (without touching the local filesystem).
+    ///
+    /// Requires `ConnectOptions.allow_local_infile: true`.
+    + fn register_infile_reader(name: String, reader: io.Reader) {
+        let m = this.infile_readers ?? {
+            let created : Map[io.Reader] = .{}
+            this.infile_readers = created
+            <- created
+        }
+        m.set(name, reader)
+    }
+
+    /// Explicitly allowlists an exact local file path for `LOAD DATA LOCAL INFILE`.
+    ///
+    /// Any server-requested filename not explicitly registered or allowlisted is rejected.
+    /// Requires `ConnectOptions.allow_local_infile: true`.
+    + fn allow_infile_path(path: String) {
+        let m = this.infile_paths ?? {
+            let created : Map[bool] = .{}
+            this.infile_paths = created
+            <- created
+        }
+        m.set(path, true)
+    }
+
+    /// Registers a custom callback for `LOAD DATA LOCAL INFILE` requests.
+    ///
+    /// The callback receives the server-requested filename and must return an `io.Reader`
+    /// (or throw `Error` to reject the request). Pass `null` to clear the callback.
+    /// Requires `ConnectOptions.allow_local_infile: true`.
+    + fn register_infile_handler(handler: ?fn(String)(io.Reader !Error)) {
+        this.infile_handler = handler
+    }
+
+    /// Removes all registered `LOAD DATA LOCAL INFILE` readers, handlers, and allowlisted paths.
+    + fn clear_infile_handlers() {
+        let r = this.infile_readers
+        if isset(r) : r.clear()
+        let p = this.infile_paths
+        if isset(p) : p.clear()
+        this.infile_handler = null
+    }
+
+    fn resolve_infile_reader(filename: String) (io.Reader, ?fs.FileStream) !Error {
+        if !this.opt_allow_local_infile {
+            throw .error("LOAD DATA LOCAL INFILE is disabled (set ConnectOptions.allow_local_infile = true)", 0, "")
+        }
+        let readers = this.infile_readers
+        if isset(readers) {
+            readers.get(filename) -> r {
+                return (r, null)
+            }
+        }
+        let handler = this.infile_handler
+        if isset(handler) {
+            let r = handler(filename) !>
+            return (r, null)
+        }
+        let paths = this.infile_paths
+        if isset(paths) && (paths.get(filename) ! false) {
+            let f = fs.stream(filename) ! throw .error("Failed to open allowlisted LOCAL INFILE '" + filename + "'", 0, "")
+            return (f, f)
+        }
+        throw .error("LOAD DATA LOCAL INFILE rejected for '" + filename + "' (not registered or allowlisted)", 0, "")
+    }
+
+    // Handles a 0xFB LOCAL_INFILE_Request packet from the server.
+    // Always sends the terminating empty packet so the MySQL protocol stays in sync even on rejection.
+    fn handle_local_infile(filename: String) !Error {
+        let reader, owned_file = this.resolve_infile_reader(filename) ! {
+            // Send empty packet so the server finishes the LOCAL INFILE exchange cleanly
+            this.send_payload("") _
+            // Drain the server's final OK/ERR packet so the connection remains usable
+            this.recv() _
+            this.check_error() _
+            throw E
+        }
+        defer {
+            if isset(owned_file) : owned_file.close() _
+        }
+
+        let buf = ByteBuffer.new(LOCAL_INFILE_CHUNK_SIZE)
+        buf.resize(LOCAL_INFILE_CHUNK_SIZE)
+        let slice = buf.view(0, LOCAL_INFILE_CHUNK_SIZE)
+
+        while true {
+            let n = reader.read(slice) ! {
+                this.send_payload("") _
+                this.recv() _
+                this.check_error() _
+                throw .error("Failed reading data for LOCAL INFILE '" + filename + "'", 0, "")
+            }
+            if n == 0 : break
+            this.send_payload(slice.view(0, n)) !>
+        }
+        // Final empty packet signals EOF to the MySQL server
+        this.send_payload("") !>
+    }
+}

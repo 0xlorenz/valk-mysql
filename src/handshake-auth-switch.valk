@@ -27,7 +27,7 @@ extend Connection {
             // sha256_password expects a single NUL byte for an empty password in AuthSwitchResponse
             this.sender.write_byte(0)
         } else {
-            this.write_auth_response(this.sender)
+            this.write_auth_response(this.sender) !>
         }
 
         this.send() !>

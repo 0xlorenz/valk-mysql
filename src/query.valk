@@ -37,6 +37,11 @@ extend Connection {
     statements: Map[CachedStatement] (.{})
     is_statement: bool (false)
     in_progress: bool (false)
+    // Server-side read-only cursor state (CURSOR_TYPE_READ_ONLY + COM_STMT_FETCH)
+    cursor_active: bool (false)
+    cursor_batch_open: bool (false)
+    cursor_stmt_id: uint (0)
+    cursor_fetch_size: uint (0)
     // Reusable buffers for zero-copy RowView scanning
     row_col_offsets: Array[uint] (.{})
     row_col_lengths: Array[uint] (.{})
@@ -67,6 +72,11 @@ extend Connection {
         } else if (this.caps & CAP.CLIENT_TRANSACTIONS) > 0 {
             this.status_flags = (read_u16_le_checked(r) !>).to(uint)
             this.warnings = 0
+        }
+        if r.remaining().length > 0 {
+            this.last_info = r.read_remaining_string()
+        } else {
+            this.last_info = ""
         }
     }
 
@@ -129,7 +139,7 @@ extend Connection {
 
         this.fetching = true
         this.more_results = false
-        this.check_result_set() ! {
+        this.check_result_set(0, 0) ! {
             this.in_progress = false
             this.fetching = false
             this.more_results = false
@@ -145,6 +155,85 @@ extend Connection {
         this.query(q, binds) !>
         this.stop_query()
         return this.affected_rows
+    }
+
+    /// Runs `q` and returns all rows of the first result set.
+    + fn query_all(q: String, binds: ?Map[?Value] (null)) Array[Map[Value]] !Error {
+        this.query(q, binds) !>
+        let rows = this.fetch_all() ! {
+            this.stop_query()
+            throw E
+        }
+        this.stop_query()
+        return rows
+    }
+
+    /// Runs `q`, returns its first row (or `null` when empty), and drains remaining rows.
+    + fn query_one(q: String, binds: ?Map[?Value] (null)) ?Map[Value] !Error {
+        this.query(q, binds) !>
+        return this.fetch_one() ! {
+            this.stop_query()
+            throw E
+        }
+    }
+
+    /// Runs `q`, returns the first column of its first row (or `null` when empty), and drains remaining rows.
+    + fn query_scalar(q: String, binds: ?Map[?Value] (null)) ?Value !Error {
+        this.query(q, binds) !>
+        return this.fetch_scalar() ! {
+            this.stop_query()
+            throw E
+        }
+    }
+
+    /// High-performance zero-copy streaming query: passes each row as a `RowView` to `handler`,
+    /// stopping early when `handler` returns `false`, draining remaining rows cleanly, and
+    /// returning the number of rows visited.
+    + fn each_row(q: String, binds: ?Map[?Value], handler: local fn(RowView)(bool !Error)) uint !Error {
+        this.query(q, binds) !>
+        return this.stream_row_views(handler) !>
+    }
+
+    /// Convenience streaming query: fetches each row into a single reused `Map[Value]` and passes
+    /// it to `handler`, stopping early when `handler` returns `false`, and returning the row count.
+    + fn each_row_map(q: String, binds: ?Map[?Value], handler: local fn(Map[Value])(bool !Error)) uint !Error {
+        this.query(q, binds) !>
+        let row : Map[Value] = .{}
+        let seen : uint = 0
+        while true {
+            let found = this.fetch_row(row) ! {
+                this.stop_query()
+                throw E
+            }
+            if !found : break
+            seen++
+            let more = handler(row) ! {
+                this.stop_query()
+                throw E
+            }
+            if !more : break
+        }
+        this.stop_query()
+        return seen
+    }
+
+    fn stream_row_views(handler: local fn(RowView)(bool !Error)) uint !Error {
+        let seen : uint = 0
+        while true {
+            let view = this.fetch_row_view() ! {
+                this.stop_query()
+                throw E
+            }
+            if !isset(view) : break
+            seen++
+            let more = handler(view) ! {
+                this.stop_query()
+                throw E
+            }
+            if !more : break
+        }
+        this.stop_query()
+        return seen
     }
 
     /// Clears staged positional (`bindv`) and named (`bind`) parameters.
@@ -181,9 +270,25 @@ extend Connection {
         let s = this.sender
         s.clear()
         s.write_byte(COM_STMT_CLOSE)
-        this.seqid = 0
+        this.reset_seq()
         s.write_u32_le(id.to(u32))
         this.send() _
+    }
+
+    fn send_stmt_reset(id: uint) !Error {
+        if this.closed : throw .error("The connection is closed", 0, "")
+        let s = this.sender
+        s.clear()
+        this.reset_seq()
+        s.write_byte(COM_STMT_RESET)
+        s.write_u32_le(id.to(u32))
+        this.send() !>
+        this.recv() !>
+        this.check_error() !>
+        let r = this.reader
+        let h = read_byte_checked(r) !>
+        if h != 0x00 : throw .error("Unexpected COM_STMT_RESET response", 0, "")
+        this.parse_ok_tail(r) !>
     }
 
     // Evicts the least-recently-used cached statement when the cache is at capacity.
@@ -206,10 +311,14 @@ extend Connection {
     }
 
     fn stop_query() {
-        if this.fetching || this.more_results : this.flush_result() _
+        if this.fetching || this.more_results || this.cursor_active : this.flush_result() _
         this.in_progress = false
         this.fetching = false
         this.more_results = false
+        this.cursor_active = false
+        this.cursor_batch_open = false
+        this.cursor_stmt_id = 0
+        this.cursor_fetch_size = 0
         this.row_serial++
         this.col_names.clear()
         this.col_types.clear()
@@ -313,7 +422,7 @@ extend Connection {
         s.clear()
         s.write_byte(COM_QUERY)
         s.write(q)
-        this.seqid = 0
+        this.reset_seq()
         this.send() !>
     }
 
@@ -353,7 +462,7 @@ extend Connection {
     fn prepare_on_server(q: String) !Error {
         let s = this.sender
         s.clear()
-        this.seqid = 0
+        this.reset_seq()
         s.write_byte(COM_STMT_PREPARE)
         s.write(q)
         this.send() !>
@@ -383,7 +492,7 @@ extend Connection {
     fn send_prep_query(q: String) !Error {
         this.prepare_cached(q) !>
         let stmt_id = this.statement_id
-        this.send_execute(stmt_id, this.param_count, null) ! {
+        this.send_execute(stmt_id, this.param_count, null, CURSOR.NONE) ! {
             if this.max_cached_statements == 0 : this.send_stmt_close(stmt_id)
             throw E
         }
@@ -396,16 +505,16 @@ extend Connection {
     ephemeral_stmt_id: uint (0)
 
     // COM_STMT_EXECUTE of a prepared statement with the values in `final_binds`
-    fn send_execute(statement_id: uint, param_count: uint, long_data_flags: ?Array[bool]) !Error {
+    fn send_execute(statement_id: uint, param_count: uint, long_data_flags: ?Array[bool], cursor_flags: CURSOR) !Error {
         let s = this.sender
         s.clear()
         defer s.clear()
 
-        this.seqid = 0
+        this.reset_seq()
         s.write_byte(COM_STMT_EXECUTE)
         s.write_u32_le(statement_id.to(u32))
         // Flags
-        s.write_byte(CURSOR.NONE.to(u8))
+        s.write_byte(cursor_flags.to(u8))
         // iteration_count: always 1
         s.write_u32_le(1)
 
@@ -486,6 +595,34 @@ extend Connection {
     }
 
     fn flush_result() !Error {
+        // If a server-side cursor is open, drain only the current in-flight batch and reset the cursor
+        if this.cursor_active {
+            if this.cursor_batch_open {
+                while true {
+                    this.recv() !>
+                    this.check_error() !>
+                    let r = this.reader
+                    let h = read_byte_checked(r) !>
+                    if h == 0xFE {
+                        if (this.caps & CAP.CLIENT_DEPRECATE_EOF) > 0 {
+                            this.parse_ok_tail(r) !>
+                        } else {
+                            this.parse_eof_tail(r) !>
+                        }
+                        break
+                    }
+                }
+                this.cursor_batch_open = false
+            }
+            let cid = this.cursor_stmt_id
+            this.cursor_active = false
+            this.cursor_stmt_id = 0
+            this.cursor_fetch_size = 0
+            this.fetching = false
+            if cid > 0 && (this.status_flags & SERVER_STATUS_LAST_ROW_SENT) == 0 {
+                this.send_stmt_reset(cid) !>
+            }
+        }
         while true {
             while this.fetching {
                 if !this.next_row_packet() !> : break
@@ -493,7 +630,7 @@ extend Connection {
             if !this.more_results : break
             this.more_results = false
             this.fetching = true
-            this.check_result_set() !>
+            this.check_result_set(0, 0) !>
         }
         if this.ephemeral_stmt_id > 0 {
             let id = this.ephemeral_stmt_id
@@ -502,7 +639,7 @@ extend Connection {
         }
     }
 
-    fn check_result_set() !Error {
+    fn check_result_set(cursor_stmt_id: uint, cursor_fetch_size: uint) !Error {
         while true {
             this.recv() !>
             this.check_error() !>
@@ -523,10 +660,34 @@ extend Connection {
                 return
             }
 
+            if first == 0xFB {
+                // LOCAL_INFILE_Request: stream allowed data, then loop to receive server OK/ERR packet
+                let filename = r.read_remaining_string()
+                this.handle_local_infile(filename) !>
+                continue
+            }
+
             // Column count (> 0)
             r.rewind(1)
             this.column_count = read_lenenc_int(r) !>
             this.read_column_data() !>
+            if cursor_stmt_id > 0 {
+                // When CLIENT_DEPRECATE_EOF is set, a read-only cursor still emits a 0xFE EOF/OK packet after columns
+                if (this.caps & CAP.CLIENT_DEPRECATE_EOF) > 0 {
+                    this.recv() !>
+                    this.check_error() !>
+                    let cr = this.reader
+                    let ch = read_byte_checked(cr) !>
+                    if ch != 0xFE : throw .error("Expected cursor EOF packet after column definitions", 0, "")
+                    this.parse_ok_tail(cr) !>
+                }
+                if (this.status_flags & SERVER_STATUS_CURSOR_EXISTS) > 0 {
+                    this.cursor_active = true
+                    this.cursor_batch_open = false
+                    this.cursor_stmt_id = cursor_stmt_id
+                    this.cursor_fetch_size = cursor_fetch_size
+                }
+            }
             this.fetching = true
             return
         }
@@ -537,6 +698,10 @@ extend Connection {
         this.in_progress = false
         this.fetching = false
         this.more_results = false
+        this.cursor_active = false
+        this.cursor_batch_open = false
+        this.cursor_stmt_id = 0
+        this.cursor_fetch_size = 0
         this.row_serial++
         this.col_names.clear()
         this.col_types.clear()
@@ -559,6 +724,12 @@ extend Connection {
         return this.more_results
     }
 
+    /// Returns whether the most recently completed result set carried stored-procedure `OUT`
+    /// parameter values (`SERVER_PS_OUT_PARAMS`).
+    + fn is_out_params() bool {
+        return (this.status_flags & SERVER_PS_OUT_PARAMS) > 0
+    }
+
     /// Advances to the next result set in a multi-statement query or stored procedure call.
     ///
     /// Drains any unread rows of the current result set first. Returns `true` if another
@@ -572,7 +743,7 @@ extend Connection {
         if !this.more_results : return false
         this.more_results = false
         this.row_serial++
-        this.check_result_set() !>
+        this.check_result_set(0, 0) !>
         return this.fetching
     }
 
@@ -582,34 +753,57 @@ extend Connection {
         if this.closed : throw .error("The connection is closed", 0, "")
         if !this.fetching : return false
 
-        this.recv() !>
-        this.check_error() !>
+        while true {
+            if this.cursor_active && !this.cursor_batch_open {
+                let s = this.sender
+                s.clear()
+                this.reset_seq()
+                s.write_byte(COM_STMT_FETCH)
+                s.write_u32_le(this.cursor_stmt_id.to(u32))
+                s.write_u32_le(this.cursor_fetch_size.to(u32))
+                this.send() !>
+                this.cursor_batch_open = true
+            }
 
-        let r = this.reader
-        let h = read_byte_checked(r) !>
-        // End-of-resultset check:
-        // - In binary protocol, row packets always start with 0x00, so 0xFE is always EOF/OK.
-        // - In text protocol, a 0xFE length prefix denotes a >=16 MiB field (packet >= 9 bytes),
-        //   whereas an EOF/OK-EOF packet is always < 9 bytes (without CLIENT_SESSION_TRACK).
-        let is_eof = h == 0xFE && (this.is_statement || r.source.length < 9)
-        if is_eof {
-            if (this.caps & CAP.CLIENT_DEPRECATE_EOF) > 0 {
-                this.parse_ok_tail(r) !>
-            } else {
-                this.parse_eof_tail(r) !>
+            this.recv() !>
+            this.check_error() !>
+
+            let r = this.reader
+            let h = read_byte_checked(r) !>
+            // End-of-resultset check:
+            // - In binary protocol, row packets always start with 0x00, so 0xFE is always EOF/OK.
+            // - In text protocol, a 0xFE length prefix denotes a >=16 MiB field (packet >= 9 bytes),
+            //   whereas an EOF/OK-EOF packet is always < 9 bytes (without CLIENT_SESSION_TRACK).
+            let is_eof = h == 0xFE && (this.is_statement || r.source.length < 9)
+            if is_eof {
+                if (this.caps & CAP.CLIENT_DEPRECATE_EOF) > 0 {
+                    this.parse_ok_tail(r) !>
+                } else {
+                    this.parse_eof_tail(r) !>
+                }
+                if this.cursor_active {
+                    this.cursor_batch_open = false
+                    if (this.status_flags & SERVER_STATUS_LAST_ROW_SENT) == 0 {
+                        // Current fetch batch finished, more rows remain on server cursor
+                        continue
+                    }
+                    this.cursor_active = false
+                    this.cursor_stmt_id = 0
+                    this.cursor_fetch_size = 0
+                }
+                this.fetching = false
+                this.row_serial++
+                if (this.status_flags & SERVER_MORE_RESULTS_EXISTS) > 0 {
+                    this.more_results = true
+                } else {
+                    this.finish_query_state()
+                }
+                return false
             }
-            this.fetching = false
+            r.rewind(1)
             this.row_serial++
-            if (this.status_flags & SERVER_MORE_RESULTS_EXISTS) > 0 {
-                this.more_results = true
-            } else {
-                this.finish_query_state()
-            }
-            return false
+            return true
         }
-        r.rewind(1)
-        this.row_serial++
-        return true
     }
 
     /// Fetches all remaining rows of the current resultset as an array of column-name maps.
@@ -907,7 +1101,8 @@ fn decode_binary_value(r: ByteReader, full_type: uint) Value !Error {
     throw .error("Bug: Unhandled MySQL column type: %{type}", 0, "")
 }
 
-// Formats a binary-protocol DATE / DATETIME / TIMESTAMP payload (length 0, 4, 7, or 11).
+// Formats a binary-protocol DATE / DATETIME / TIMESTAMP payload (length 0, 4, 7, or 11)
+// using a stack buffer (zero intermediate string allocations).
 fn format_binary_datetime(is_date: bool, body: local &[u8]) String {
     let len = body.length
     let year : uint = 0
@@ -933,16 +1128,44 @@ fn format_binary_datetime(is_date: bool, body: local &[u8]) String {
             | ((body.get(9) ! 0).to(uint) << 16)
             | ((body.get(10) ! 0).to(uint) << 24)
     }
-    let date = "%{year.to(String).pad_left(4, '0')}-%{month.to(String).pad_left(2, '0')}-%{day.to(String).pad_left(2, '0')}"
-    if is_date : return date
-    let time = "%{hour.to(String).pad_left(2, '0')}:%{min.to(String).pad_left(2, '0')}:%{sec.to(String).pad_left(2, '0')}"
-    if len == 11 {
-        return date + " " + time + "." + usec.to(String).pad_left(6, '0')
+    let buf : [u8 x 32] = @undefined
+    let p : uint = 0
+    buf[p++] = ('0' + (year / 1000) % 10).to(u8)
+    buf[p++] = ('0' + (year / 100) % 10).to(u8)
+    buf[p++] = ('0' + (year / 10) % 10).to(u8)
+    buf[p++] = ('0' + year % 10).to(u8)
+    buf[p++] = '-'
+    buf[p++] = ('0' + (month / 10) % 10).to(u8)
+    buf[p++] = ('0' + month % 10).to(u8)
+    buf[p++] = '-'
+    buf[p++] = ('0' + (day / 10) % 10).to(u8)
+    buf[p++] = ('0' + day % 10).to(u8)
+    if !is_date {
+        buf[p++] = ' '
+        buf[p++] = ('0' + (hour / 10) % 10).to(u8)
+        buf[p++] = ('0' + hour % 10).to(u8)
+        buf[p++] = ':'
+        buf[p++] = ('0' + (min / 10) % 10).to(u8)
+        buf[p++] = ('0' + min % 10).to(u8)
+        buf[p++] = ':'
+        buf[p++] = ('0' + (sec / 10) % 10).to(u8)
+        buf[p++] = ('0' + sec % 10).to(u8)
+        if len == 11 {
+            buf[p++] = '.'
+            buf[p++] = ('0' + (usec / 100000) % 10).to(u8)
+            buf[p++] = ('0' + (usec / 10000) % 10).to(u8)
+            buf[p++] = ('0' + (usec / 1000) % 10).to(u8)
+            buf[p++] = ('0' + (usec / 100) % 10).to(u8)
+            buf[p++] = ('0' + (usec / 10) % 10).to(u8)
+            buf[p++] = ('0' + usec % 10).to(u8)
+        }
     }
-    return date + " " + time
+    let slice : local &[u8] = &buf
+    return slice.view(0, p).to_string()
 }
 
-// Formats a binary-protocol TIME payload (length 0, 8, or 12) as standard MySQL `[-]HHH:MM:SS[.uuuuuu]`.
+// Formats a binary-protocol TIME payload (length 0, 8, or 12) as `[-]HHH:MM:SS[.uuuuuu]`
+// using a stack buffer.
 fn format_binary_time(body: local &[u8]) String {
     let len = body.length
     if len == 0 : return "00:00:00"
@@ -955,14 +1178,42 @@ fn format_binary_time(body: local &[u8]) String {
     let min : uint = (body.get(6) ! 0).to(uint)
     let sec : uint = (body.get(7) ! 0).to(uint)
     let total_hours = days * 24 + hour
-    let sign = negative ? "-" : ""
-    let base = "%{sign}%{total_hours.to(String).pad_left(2, '0')}:%{min.to(String).pad_left(2, '0')}:%{sec.to(String).pad_left(2, '0')}"
+
+    let buf : [u8 x 32] = @undefined
+    let p : uint = 0
+    if negative : buf[p++] = '-'
+    if total_hours < 100 {
+        buf[p++] = ('0' + (total_hours / 10) % 10).to(u8)
+        buf[p++] = ('0' + total_hours % 10).to(u8)
+    } else {
+        let digits : [u8 x 16] = @undefined
+        let d : uint = 0
+        let h = total_hours
+        while h > 0 {
+            digits[d++] = ('0' + h % 10).to(u8)
+            h /= 10
+        }
+        while d > 0 : buf[p++] = digits[--d]
+    }
+    buf[p++] = ':'
+    buf[p++] = ('0' + (min / 10) % 10).to(u8)
+    buf[p++] = ('0' + min % 10).to(u8)
+    buf[p++] = ':'
+    buf[p++] = ('0' + (sec / 10) % 10).to(u8)
+    buf[p++] = ('0' + sec % 10).to(u8)
     if len == 12 {
         let usec : uint = (body.get(8) ! 0).to(uint)
             | ((body.get(9) ! 0).to(uint) << 8)
             | ((body.get(10) ! 0).to(uint) << 16)
             | ((body.get(11) ! 0).to(uint) << 24)
-        return base + "." + usec.to(String).pad_left(6, '0')
+        buf[p++] = '.'
+        buf[p++] = ('0' + (usec / 100000) % 10).to(u8)
+        buf[p++] = ('0' + (usec / 10000) % 10).to(u8)
+        buf[p++] = ('0' + (usec / 1000) % 10).to(u8)
+        buf[p++] = ('0' + (usec / 100) % 10).to(u8)
+        buf[p++] = ('0' + (usec / 10) % 10).to(u8)
+        buf[p++] = ('0' + usec % 10).to(u8)
     }
-    return base
+    let slice : local &[u8] = &buf
+    return slice.view(0, p).to_string()
 }
