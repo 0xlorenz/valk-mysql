@@ -14,7 +14,7 @@ vman install github.com/0xlorenz/valk-mysql
 
 ## Quick start
 
-```rust
+```v
 use mysql
 
 let db = mysql.connect("127.0.0.1", "user", "password", "dbname", 3306) ! panic(E.message)
@@ -60,7 +60,7 @@ db.with_transaction(fn(c: mysql.Connection) !mysql.Error {
 | Large payloads & results | `Value.bytes(...)`, `fetch_all()` | `stmt.send_long_data(idx, reader)`, `stmt.set_fetch_size(rows)` server cursors |
 | Escaping | Bound parameters | `escape_string`, `quote_string`, `quote_identifier` (plus zero-alloc `_into` variants) |
 
-```rust
+```v
 let find = db.prepare_positional("SELECT id, name, balance FROM users WHERE org_id = ?") ! panic(E.message)
 defer find.close()
 find.bind_int(0, 42) ! panic(E.message)
@@ -82,7 +82,7 @@ Single-connection throughput against local MariaDB 13 (`bench/`, ops/sec): **sel
 <details>
 <summary><strong>Connection options, TLS, Unix sockets &amp; values</strong></summary>
 
-```rust
+```v
 // Full options (timeouts, compression, charset, session vars, SQLi defense)
 let db = mysql.connect_options(mysql.ConnectOptions {
     host: "127.0.0.1"
@@ -112,7 +112,7 @@ let db4 = mysql.connect_unix("/var/run/mysqld/mysqld.sock", "user", "pw", "app")
 <details>
 <summary><strong>Using with <code>valk-sql</code> &amp; error handling</strong></summary>
 
-```rust
+```v
 use sql
 use mysql
 
