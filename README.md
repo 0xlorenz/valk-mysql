@@ -2,7 +2,7 @@
 
 Pure-Valk MySQL and MariaDB client (protocol v10) — binary prepared statements, zero-copy row scanning, TLS, transactions, and `valk-sql` support with zero C dependencies.
 
-**[Example](example/) · [API Reference](docs/api.md) · [Full API](docs/api-full.md)**
+**[API Reference](docs/api.md) · [Full API](docs/api-full.md)**
 
 ## Install
 
